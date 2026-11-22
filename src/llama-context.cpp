@@ -3166,6 +3166,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return false;
     }
 
+    // The same weights can be used with different expert IDs in later loop passes.
+    if (lctx->model.arch == LLM_ARCH_INKLING2_LOOP) {
+        return false;
+    }
+
     const ggml_tensor * ids = node->src[2];
     if (ggml_nelements(ids) == 0) {
         return true;
