@@ -1,0 +1,68 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+#if USE_SUBGROUP
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#endif
+
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint LANES = 16;
+layout(push_constant) uniform Parameters { uint v[24]; uint off[8]; } p;
+layout(binding = 0) readonly buffer Cur { float cur[]; };
+layout(binding = 1) readonly buffer Msg { float msg[]; };
+layout(binding = 2) readonly buffer Gain { float gain_w[]; };
+layout(binding = 3) readonly buffer Forget { float forget_w[]; };
+layout(binding = 4) readonly buffer Gate { float gate[]; };
+layout(binding = 7) writeonly buffer D { float d[]; };
+
+#if !USE_SUBGROUP
+shared vec2 sums[128];
+#endif
+
+float activation(float x) {
+    return 1.0f - 2.0f / (exp(2.0f*x) + 1.0f);
+}
+
+void main() {
+#if USE_SUBGROUP
+    const uint tid = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+#else
+    const uint tid = gl_LocalInvocationID.x;
+#endif
+    const uint lane = tid % LANES;
+    const uint row = gl_WorkGroupID.x * (128u / LANES) + tid / LANES;
+    const uint k = p.v[1];
+    vec2 sum = vec2(0);
+    if (row < p.v[0]) {
+        [[unroll]] for (uint i = lane; i < k; i += LANES) {
+            const float b = gate[p.off[4] + i];
+            sum.x = fma(gain_w[p.off[2] + row*k + i], b, sum.x);
+            sum.y = fma(forget_w[p.off[3] + row*k + i], b, sum.y);
+        }
+    }
+#if USE_SUBGROUP
+    if (LANES == 8) {
+        sum = subgroupClusteredAdd(sum, 8);
+    } else if (LANES == 16) {
+        sum = subgroupClusteredAdd(sum, 16);
+    } else {
+        sum = subgroupClusteredAdd(sum, 32);
+    }
+#else
+    sums[tid] = sum;
+    barrier();
+    [[unroll]] for (uint stride = LANES / 2; stride > 0; stride /= 2) {
+        if (lane < stride) {
+            sums[tid] += sums[tid + stride];
+        }
+        barrier();
+    }
+    sum = sums[tid];
+#endif
+    if (lane == 0 && row < p.v[0]) {
+        const float input_value = cur[p.off[0] + row];
+        const float gain = activation(sum.x), forget = activation(sum.y);
+        precise float value = (input_value - forget*input_value) + gain*msg[p.off[1] + row];
+        d[p.off[7] + row] = value;
+    }
+}

@@ -22,6 +22,7 @@ layout (push_constant) uniform parameter
     uint gating_func;
     uint has_bias;
     uint with_norm;
+    float norm_eps;
     float output_scale;
     float output_bias;
 };
@@ -198,7 +199,7 @@ void main() {
 
     if (with_norm != 0) {
         wt_sum              = subgroupAdd(wt_sum);
-        wt_sum              = clamp(wt_sum, clamp_min, clamp_max);
+        wt_sum              = norm_eps > 0.0f ? wt_sum + norm_eps : clamp(wt_sum, clamp_min, clamp_max);
         const float inv_sum = 1.0f / wt_sum;
 
         [[unroll]]

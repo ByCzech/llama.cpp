@@ -1,0 +1,56 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Parameters { uint v[24]; uint off[8]; } p;
+layout(binding = 0) readonly buffer History { float history[]; };
+layout(binding = 1) readonly buffer W { float w[]; };
+layout(binding = 2) readonly buffer Current { float current[]; };
+layout(binding = 3) readonly buffer T { float t[]; };
+#if WRITE_HISTORY
+layout(binding = 4) writeonly buffer NewHistory { float new_history[]; };
+#endif
+#if WRITE_RESULT
+layout(binding = 7) writeonly buffer D { float d[]; };
+#endif
+
+float sample_at(uint base, uint lag, uint width, float last) {
+    return lag == width ? last : history[base + lag];
+}
+
+void main() {
+    const uint channel = gl_GlobalInvocationID.x;
+    if (channel >= p.v[0]) {
+        return;
+    }
+
+    const uint taps = p.v[2], width = taps - 1;
+    const uint hi = p.off[0] + channel * width;
+    const float last = current[p.off[2] + channel];
+
+#if WRITE_RESULT
+    const uint wi = p.off[1] + channel * taps;
+    precise float sum = 0.0;
+    if (taps == 4) {
+        sum = dot(vec4(history[hi], history[hi+1], history[hi+2], last),
+                  vec4(w[wi], w[wi+1], w[wi+2], w[wi+3]));
+    } else {
+        for (uint lag = 0; lag < taps; ++lag) {
+            sum += sample_at(hi, lag, width, last) * w[wi + lag];
+        }
+    }
+    if (p.v[3] != 0) {
+        const uint head = channel / p.v[3];
+        for (uint lag = 0; lag < taps; ++lag) {
+            sum += sample_at(hi, width - lag, width, last) * t[p.off[3] + head*taps + lag];
+        }
+    }
+    precise float result = (last + sum) * uintBitsToFloat(p.v[1]);
+    d[p.off[7] + channel] = result;
+#endif
+
+#if WRITE_HISTORY
+    const uint dest = p.off[4] + channel * width;
+    for (uint lag = 0; lag < width; ++lag) {
+        new_history[dest + lag] = sample_at(hi, lag + 1, width, last);
+    }
+#endif
+}

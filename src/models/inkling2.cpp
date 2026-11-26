@@ -1,6 +1,9 @@
 #include "models.h"
 #include "../llama-memory-hybrid-iswa.h"
 
+#include <cstdlib>
+#include <cstring>
+
 void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_ATTENTION_QK_CLIP,           hparams.f_qk_clip);
@@ -222,6 +225,13 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
     ggml_tensor * past = ggml_view_3d(ctx0, history, n_conv - 1, n_channels, n_seqs, history->nb[1], history->nb[2], offset*history->nb[1]);
 
+    const char * history_mode = getenv("GGML_VK_SHORT_CONV_HISTORY");
+    const bool order_history = history_mode && n_seq_tokens == 1 && n_seqs == 1 && cparams.n_rs_seq == 0 &&
+        (!std::strcmp(history_mode, "ordered") || !std::strcmp(history_mode, "split") || !std::strcmp(history_mode, "fused"));
+    if (order_history && dynamic) {
+        // Schedule the independent coefficient projection before the state write.
+        ggml_build_forward_expand(gf, dynamic);
+    }
     ggml_tensor * x = ggml_transpose(ctx0, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs));
     x = ggml_concat(ctx0, past, x, 0);
 
@@ -248,7 +258,11 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
         }
     }
 
-    return ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
+    out = ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
+    if (order_history) {
+        ggml_build_forward_expand(gf, out);
+    }
+    return out;
 }
 
 // mix a cross-pass message into a looped layer input: (1 - forget)*cur + gain*message, both gated on cur and message

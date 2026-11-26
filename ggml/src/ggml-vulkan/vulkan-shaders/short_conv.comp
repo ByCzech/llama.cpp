@@ -1,0 +1,32 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Parameters { uint v[24]; uint off[8]; } p;
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) readonly buffer W { float w[]; };
+layout(binding = 2) readonly buffer R { float r[]; };
+layout(binding = 3) readonly buffer T { float t[]; };
+layout(binding = 7) writeonly buffer D { float d[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.v[0]) {
+        return;
+    }
+    uint taps = p.v[2];
+    uint xi = p.off[0] + taps * i, wi = p.off[1] + taps * i;
+    precise float s = 0.0;
+    if (taps == 4) {
+        s = dot(vec4(x[xi], x[xi+1], x[xi+2], x[xi+3]), vec4(w[wi], w[wi+1], w[wi+2], w[wi+3]));
+    } else {
+        for (uint lag = 0; lag < taps; ++lag) {
+            s += x[xi + lag] * w[wi + lag];
+        }
+    }
+    if (p.v[3] != 0) {
+        uint head = i / p.v[3];
+        for (uint lag = 0; lag < taps; ++lag) {
+            s += x[xi + taps - 1 - lag] * t[p.off[3] + head * taps + lag];
+        }
+    }
+    precise float value = (r[p.off[2] + i] + s) * uintBitsToFloat(p.v[1]);
+    d[p.off[7] + i] = value;
+}

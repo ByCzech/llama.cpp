@@ -534,6 +534,7 @@ struct vk_op_topk_moe_push_constants {
     uint32_t gating_func;
     uint32_t has_bias;
     uint32_t with_norm;
+    float norm_eps;
     float output_scale;
     float output_bias;
 };
@@ -711,6 +712,10 @@ struct vk_op_conv_transpose_1d_push_constants {
     uint32_t nb1;
 
     int32_t s0;
+};
+
+struct vk_op_residual_gate_push_constants {
+    uint32_t count;
 };
 
 struct vk_op_snake_push_constants {

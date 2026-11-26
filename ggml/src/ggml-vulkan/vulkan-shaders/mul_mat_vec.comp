@@ -16,6 +16,27 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 uint a_offset, b_offset, d_offset, y_offset;
 
+#if defined(DATA_A_NVFP4) && defined(MUL_MAT_ID) && !defined(USE_OCP_FP4)
+layout(constant_id = 3) const bool NVFP4_ID_PACKED = false;
+
+vec4 nvfp4_unpack4(uint packed, uint shift) {
+    const uvec4 indices = (uvec4(packed) >> (uvec4(0, 8, 16, 24) + shift)) & 15u;
+    return vec4(float(kvalues_mxfp4[indices.x]), float(kvalues_mxfp4[indices.y]),
+                float(kvalues_mxfp4[indices.z]), float(kvalues_mxfp4[indices.w]));
+}
+
+// Eight aligned values share one scale and occupy two packed words.
+void nvfp4_dequantize8(uint ib, uint iqs, uint offset, out vec4 v0, out vec4 v1) {
+    const uint sub = iqs >> 4;
+    const uint shift = (iqs & 8u) >> 1;
+    const uint index = (sub * 8u + (iqs & 7u)) / 4u;
+    const uint scale_word = data_a_packed32[offset + ib].d[0];
+    const float scale = ue4m3_to_fp32(uint8_t((scale_word >> (sub*8u)) & 255u));
+    v0 = nvfp4_unpack4(data_a_packed32[offset + ib].qs[index], shift)*scale*0.5;
+    v1 = nvfp4_unpack4(data_a_packed32[offset + ib].qs[index + 1], shift)*scale*0.5;
+}
+#endif
+
 vec4 load_b(const uint j, const uint iybs, const uint iqs, const bool lastiter, out bool OOB_y, out bool OOB_z, out bool OOB_w) {
     // Check if the latter elements are OOB, and don't fetch B or accumulate it.
     OOB_y = lastiter && (iybs + iqs + y_offset >= p.ncols);
@@ -74,8 +95,16 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
             ibi += p.ncols;
 
 #if K_PER_ITER == 8
-            vec4 v = dequantize4(ib, iqs, a_offset);
-            vec4 v2 = dequantize4(ib, iqs+(4/QUANT_R), a_offset);
+            vec4 v, v2;
+#if defined(DATA_A_NVFP4) && defined(MUL_MAT_ID) && !defined(USE_OCP_FP4)
+            if (NVFP4_ID_PACKED) {
+                nvfp4_dequantize8(ib, iqs, a_offset, v, v2);
+            } else
+#endif
+            {
+                v = dequantize4(ib, iqs, a_offset);
+                v2 = dequantize4(ib, iqs+(4/QUANT_R), a_offset);
+            }
 
             const vec2 dm = get_dm(ib, a_offset);
             if (dm.y != 0) { // quant has min component
