@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml-backend.h"
+#include "llama-memory-view.h"
 
 #include <map>
 #include <memory>
@@ -93,6 +94,7 @@ public:
     void flush_uploads(ggml_backend_t backend);
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+    void visit_buffers(const llama_memory_buffer_visitor & visitor) const;
 
     // borrowing: each device caches its last layers in the part of its compute buffer that only the large ubatches use
     // the graphs of small ubatches have the banks as their first tensors, the large ubatches overwrite them

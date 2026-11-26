@@ -1,4 +1,5 @@
 #include "ggml-vulkan-common.h"
+#include "ggml-backend-memory.h"
 
 #include <numeric>
 
@@ -19685,11 +19686,72 @@ static ggml_backend_feature * ggml_backend_vk_get_features(ggml_backend_reg_t re
     return features + 1;
 }
 
+static uint32_t ggml_backend_vk_memory_buffer_flags(ggml_backend_buffer_t buffer) {
+    // Multi-device host buffers start as plain allocations and are imported on demand.
+    return buffer->iface.free_buffer == ggml_backend_vk_host_buffer_free_buffer && !vk_instance.multi_device ?
+        GGML_BACKEND_MEMORY_BUFFER_HOST_PINNED : 0;
+}
+
+static ggml_backend_memory_allocation_status ggml_backend_vk_memory_allocations(
+        ggml_backend_buffer_t buffer, ggml_backend_memory_allocation_callback callback, void * user_data) {
+    const auto size = ggml_backend_buffer_get_size(buffer);
+    // Generic zero-size probes have a Vulkan type but no private context or VkDeviceMemory.
+    if (size == 0 && !buffer->context) {
+        return GGML_BACKEND_MEMORY_ALLOCATION_COMPLETE;
+    }
+    const auto visit = [&](const vk_buffer & native, size_t offset, ggml_backend_dev_t device, bool pinned) {
+        if (!native) {
+            return GGML_BACKEND_MEMORY_ALLOCATION_UNAVAILABLE;
+        }
+        if (native->size == 0 && !native->device_memory) {
+            return size == 0 ? GGML_BACKEND_MEMORY_ALLOCATION_COMPLETE : GGML_BACKEND_MEMORY_ALLOCATION_UNAVAILABLE;
+        }
+        const auto * ctx = device ? static_cast<const ggml_backend_vk_device_context *>(device->context) : nullptr;
+        if (offset > native->size || size > native->size - offset ||
+            !native->device_memory || !native->device || !ctx || native->device->idx != size_t(ctx->device)) {
+            return GGML_BACKEND_MEMORY_ALLOCATION_UNAVAILABLE;
+        }
+        return ggml_vk_memory_visit(native->memory_allocation, native->device.get(), native.get(), device,
+            pinned, offset, size, callback, user_data);
+    };
+    auto * device = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buffer));
+    if (buffer->iface.free_buffer == ggml_backend_vk_host_buffer_free_buffer) {
+        std::vector<vk_buffer> views;
+        size_t offset = 0;
+        {
+            std::shared_lock<std::shared_mutex> guard(vk_instance.host_allocations_mutex);
+            if (!ggml_vk_memory_host_views(vk_instance.host_allocations, buffer->context, size, views, offset)) {
+                return GGML_BACKEND_MEMORY_ALLOCATION_UNAVAILABLE;
+            }
+        }
+        // Never call host_get here: it can import memory and initialize a device view.
+        if (views.empty() || !device) {
+            return GGML_BACKEND_MEMORY_ALLOCATION_UNAVAILABLE;
+        }
+        auto status = GGML_BACKEND_MEMORY_ALLOCATION_COMPLETE;
+        auto * reg = ggml_backend_dev_backend_reg(device);
+        for (const auto & view : views) {
+            if (!view->device || visit(view, offset,
+                    ggml_backend_vk_reg_get_device(reg, view->device->idx), true) != GGML_BACKEND_MEMORY_ALLOCATION_COMPLETE) {
+                status = GGML_BACKEND_MEMORY_ALLOCATION_UNAVAILABLE;
+            }
+        }
+        return status;
+    }
+    if (buffer->iface.free_buffer != ggml_backend_vk_buffer_free_buffer) {
+        return GGML_BACKEND_MEMORY_ALLOCATION_UNSUPPORTED;
+    }
+    const auto * ctx = static_cast<const ggml_backend_vk_buffer_context *>(buffer->context);
+    return visit(ctx ? ctx->dev_buffer : nullptr, 0, device, false);
+}
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     UNUSED(reg);
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *) ggml_backend_vk_get_features;
     }
+    if (strcmp(name, "tllama_buffer_memory_flags") == 0) { return (void *) ggml_backend_vk_memory_buffer_flags; }
+    if (strcmp(name, "tllama_buffer_memory_allocations_v1") == 0) { return (void *) ggml_backend_vk_memory_allocations; }
 #if !defined(_WIN32)
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *) ggml_backend_vk_comm_init;

@@ -221,6 +221,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_dots3note(params);
         case LLM_ARCH_DEEPSEEK4:
             return new llama_model_deepseek4(params);
+        case LLM_ARCH_INSTELLA_MOE:
+            return new llama_model_instella_moe(params);
         case LLM_ARCH_DEEPSEEK41:
             return new llama_model_deepseek41(params);
         case LLM_ARCH_XING4_0:
@@ -1369,7 +1371,7 @@ static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices,
             auto * buft = ggml_backend_dev_buffer_type(dev);
             // skip
             if (buft != ggml_backend_cpu_buffer_type()) {
-                buft_list.emplace_back(dev, buft);
+                buft_list.push_back({dev, buft, dev});
             }
         }
     }
@@ -1384,7 +1386,8 @@ static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices,
         for (const auto & dev : devices) {
             ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev.dev);
             if (buft) {
-                buft_list.emplace_back(dev.dev, buft);
+                // Host storage serves the CPU candidate path, even when a GPU validates its supported ops.
+                buft_list.push_back({dev.dev, buft, ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)});
                 break;
             }
         }
@@ -1403,7 +1406,7 @@ static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices,
         if (ggml_backend_dev_get_extra_bufts_fn) {
             ggml_backend_buffer_type_t * extra_bufts = ggml_backend_dev_get_extra_bufts_fn(cpu_dev);
             while (extra_bufts && *extra_bufts) {
-                buft_list.emplace_back(cpu_dev, *extra_bufts);
+                buft_list.push_back({cpu_dev, *extra_bufts, cpu_dev});
                 ++extra_bufts;
             }
         }
@@ -1413,7 +1416,7 @@ static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices,
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-            buft_list.emplace_back(dev, ggml_backend_dev_buffer_type(dev));
+            buft_list.push_back({dev, ggml_backend_dev_buffer_type(dev), dev});
         }
     }
 
@@ -1441,7 +1444,7 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
             }();
             auto * buft = ggml_backend_split_buffer_type_fn(dev_index, tensor_split);
             if (buft != nullptr) {
-                buft_list.emplace_back(dev, buft);
+                buft_list.push_back({dev, buft, dev});
             }
         } else {
             throw std::runtime_error(format("device %s does not support split buffers", ggml_backend_dev_name(dev)));
@@ -1449,7 +1452,7 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
     }
 
     // add the device default buffer type
-    buft_list.emplace_back(dev, ggml_backend_dev_buffer_type(dev));
+    buft_list.push_back({dev, ggml_backend_dev_buffer_type(dev), dev});
 
     // add the device extra buffer type (if any)
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
@@ -1460,7 +1463,7 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
         if (ggml_backend_dev_get_extra_bufts_fn) {
             ggml_backend_buffer_type_t * extra_bufts = ggml_backend_dev_get_extra_bufts_fn(dev);
             while (extra_bufts && *extra_bufts) {
-                buft_list.emplace_back(dev, *extra_bufts);
+                buft_list.push_back({dev, *extra_bufts, dev});
                 ++extra_bufts;
             }
         }
@@ -1491,6 +1494,8 @@ struct llama_model::impl {
 
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
+    std::unordered_set<ggml_backend_buffer_t> mmap_buffers;
+    std::vector<llama_memory_tensor_role> memory_tensor_roles;
 
     buft_list_t cpu_buft_list;
     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
@@ -2087,6 +2092,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     if (buf == nullptr) {
                         throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
                     }
+                    pimpl->mmap_buffers.insert(buf);
                     bufs.emplace_back(buf);
                 }
             }
@@ -2542,9 +2548,12 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
     }
+    llama_memory_tensor_assignment assignment;
     ggml_tensor * t = ml.create_tensor(
         hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
-        tn, ne, flags);
+        tn, ne, flags, &assignment);
+    llama_memory_record_tensor_role(pimpl->memory_tensor_roles, t, tn,
+        (flags & TENSOR_DUPLICATED) != 0, hparams.n_layer(), hparams.n_layer_all, assignment);
 
     if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_NO_SCALE)) {
         return t;
@@ -2576,9 +2585,12 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
             }
             ne = gguf_get_tensor_ne(ml.metadata, tid);
         }
+        llama_memory_tensor_assignment scale_assignment;
         ggml_tensor * s = ml.create_tensor(
             hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
-            tn_s, {ne[0], ne[1], ne[2], ne[3]}, scale_flags);
+            tn_s, {ne[0], ne[1], ne[2], ne[3]}, scale_flags, &scale_assignment);
+        llama_memory_record_tensor_role(pimpl->memory_tensor_roles, s, tn_s,
+            (scale_flags & TENSOR_DUPLICATED) != 0, hparams.n_layer(), hparams.n_layer_all, scale_assignment);
         if (t != nullptr && s != nullptr) {
             if (s->type != GGML_TYPE_F32) {
                 throw std::runtime_error(format("scale tensor %s must be F32", s->name));
@@ -2645,6 +2657,46 @@ std::vector<llama_model::mapping> llama_model::get_mappings() const {
         res.push_back({ pimpl->mapping_paths[i], pimpl->mappings[i]->addr(), pimpl->mappings[i]->size() });
     }
     return res;
+}
+
+bool llama_model::visit_buffers(const llama_memory_buffer_visitor & visitor) const {
+    if (params.no_alloc || params.vocab_only) {
+        return false;
+    }
+    for (const auto & entry : pimpl->ctxs_bufs) {
+        for (const auto & buffer : entry.second) {
+            const auto backing = pimpl->mmap_buffers.count(buffer.get()) ?
+                LLAMA_MEMORY_BACKING_MMAP : LLAMA_MEMORY_BACKING_ALLOCATED;
+            llama_memory_visit_buffer(buffer.get(), LLAMA_MEMORY_COMPONENT_MODEL_WEIGHTS, visitor, backing);
+        }
+    }
+    return true;
+}
+
+bool llama_model_visit_buffers(const llama_model * model, const llama_memory_buffer_visitor & visitor) {
+    return model && model->visit_buffers(visitor);
+}
+
+bool llama_model::visit_placement(const llama_memory_placement_visitor & visitor) const {
+    if (params.no_alloc || params.vocab_only) {
+        return false;
+    }
+    return llama_memory_visit_tensor_roles(pimpl->memory_tensor_roles, tensors_by_name,
+        hparams.n_layer(), params.load_mtp ? hparams.n_layer_all : hparams.n_layer(), visitor);
+}
+
+bool llama_model_visit_placement(const llama_model * model, const llama_memory_placement_visitor & visitor) {
+    return model && model->visit_placement(visitor);
+}
+
+bool llama_model_visit_loras(const llama_model * model, const llama_memory_lora_visitor & visitor) {
+    if (!model) {
+        return false;
+    }
+    for (const auto * adapter : model->loras) {
+        visitor(adapter);
+    }
+    return true;
 }
 
 bool llama_model::no_alloc() const {
@@ -2831,7 +2883,7 @@ void llama_model::print_info() const {
                 arch == LLM_ARCH_DEEPSEEK32 || arch == LLM_ARCH_GLM_DSA ||
                 arch == LLM_ARCH_DOTS3NOTE || arch == LLM_ARCH_MISTRAL4 ||
                 arch == LLM_ARCH_MISTRAL_LARGE4 || arch == LLM_ARCH_HY_V4 ||
-                arch == LLM_ARCH_HY_V4_FLASH) {
+                arch == LLM_ARCH_HY_V4_FLASH || arch == LLM_ARCH_INSTELLA_MOE) {
             LLAMA_LOG_INFO("%s: n_layer_dense_lead    = %d\n",     __func__, hparams.n_layer_dense_lead);
             LLAMA_LOG_INFO("%s: n_lora_q              = %d\n",     __func__, hparams.n_lora_q);
             LLAMA_LOG_INFO("%s: n_lora_kv             = %d\n",     __func__, hparams.n_lora_kv);
@@ -2943,8 +2995,8 @@ static bool buft_supported(ggml_backend_buffer_type_t buft, ggml_backend_dev_t d
 template<typename F>
 static ggml_backend_buffer_type_t select_buft(const buft_list_t & buft_list, const F & fn) {
     for (const auto & cur : buft_list) {
-        ggml_backend_dev_t cur_dev = cur.first;
-        ggml_backend_buffer_type_t cur_buft = cur.second;
+        ggml_backend_dev_t cur_dev = cur.device;
+        ggml_backend_buffer_type_t cur_buft = cur.buft;
         if (buft_supported(cur_buft, cur_dev, fn)) {
             return cur_buft;
         }
@@ -3915,6 +3967,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_POCKETTTS:
         case LLM_ARCH_MOSHI:
         case LLM_ARCH_ZONOS3:
+        case LLM_ARCH_INSTELLA_MOE:
         case LLM_ARCH_LIMITE:
         case LLM_ARCH_TINY_VOCA:
         case LLM_ARCH_ERGO:

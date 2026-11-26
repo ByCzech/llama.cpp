@@ -473,6 +473,16 @@ void llama_memory_recurrent::set_rs_idx(llama_seq_id seq_id, uint32_t idx) {
     rs_idx[seq_id] = idx;
 }
 
+bool llama_memory_recurrent::visit_buffers(const llama_memory_buffer_visitor & visitor) const {
+    if (ctxs_bufs.no_alloc) {
+        return false;
+    }
+    for (const auto & entry : ctxs_bufs) {
+        llama_memory_visit_buffer(entry.second.get(), LLAMA_MEMORY_COMPONENT_RECURRENT_STATE, visitor);
+    }
+    return true;
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_recurrent::memory_breakdown() const {
     return ctxs_bufs.memory_breakdown();
 }
