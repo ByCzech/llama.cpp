@@ -2759,8 +2759,14 @@ bool llama_model::visit_placement(const llama_memory_placement_visitor & visitor
     if (params.no_alloc || params.vocab_only) {
         return false;
     }
-    return llama_memory_visit_tensor_roles(pimpl->memory_tensor_roles, tensors_by_name,
-        hparams.n_layer(), params.load_mtp ? hparams.n_layer_all : hparams.n_layer(), visitor);
+    int32_t n_layer = hparams.n_layer();
+    int32_t n_layer_all = params.load_mtp ? hparams.n_layer_all : n_layer;
+    if (arch == LLM_ARCH_INKLING2_LOOP) {
+        // Extra loop slots own state, but share the physical layers' weights.
+        n_layer = static_cast<const llama_model_inkling2_loop &>(*this).n_layer_phys();
+        n_layer_all = n_layer;
+    }
+    return llama_memory_visit_tensor_roles(pimpl->memory_tensor_roles, tensors_by_name, n_layer, n_layer_all, visitor);
 }
 
 bool llama_model_visit_placement(const llama_model * model, const llama_memory_placement_visitor & visitor) {
