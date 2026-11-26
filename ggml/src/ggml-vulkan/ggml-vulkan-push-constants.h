@@ -790,6 +790,10 @@ struct vk_op_conv_transpose_1d_push_constants {
     int32_t s0;
 };
 
+struct vk_op_residual_gate_push_constants {
+    uint32_t count;
+};
+
 struct vk_op_snake_push_constants {
     uint32_t ne0;
     uint32_t ne1;

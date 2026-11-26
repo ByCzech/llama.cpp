@@ -824,6 +824,16 @@ void process_shaders() {
     string_to_spv("col2im_1d_bf16", "col2im_1d.comp", {{"DATA_A_BF16", "1"}, {"A_TYPE", "uint16_t"},  {"D_TYPE", "uint16_t"}});
 
     string_to_spv("snake_f32",  "snake.comp", {{"DATA_A_F32", "1"},  {"A_TYPE", "float"},     {"D_TYPE", "float"}});
+    string_to_spv("l2_clip", "l2_clip.comp", {});
+    string_to_spv("controller_gate", "controller_gate.comp", {{"USE_SUBGROUP", "0"}});
+    string_to_spv("controller_gate_subgroup", "controller_gate.comp", {{"USE_SUBGROUP", "1"}});
+    string_to_spv("short_conv", "short_conv.comp", {});
+    string_to_spv("short_conv_history_store", "short_conv_history.comp", {{"WRITE_HISTORY", "1"}, {"WRITE_RESULT", "0"}});
+    string_to_spv("short_conv_history_result", "short_conv_history.comp", {{"WRITE_HISTORY", "0"}, {"WRITE_RESULT", "1"}});
+    string_to_spv("short_conv_history_fused", "short_conv_history.comp", {{"WRITE_HISTORY", "1"}, {"WRITE_RESULT", "1"}});
+    string_to_spv("situ", "situ.comp", {});
+    string_to_spv("rel_bias", "rel_bias.comp", {});
+    string_to_spv("residual_gate_f32", "residual_gate.comp", {});
     string_to_spv("snake_f16",  "snake.comp", {{"DATA_A_F16", "1"},  {"A_TYPE", "float16_t"}, {"D_TYPE", "float16_t"}});
     string_to_spv("snake_bf16", "snake.comp", {{"DATA_A_BF16", "1"}, {"DATA_D_BF16", "1"}, {"A_TYPE", "uint16_t"},  {"D_TYPE", "uint16_t"}});
 

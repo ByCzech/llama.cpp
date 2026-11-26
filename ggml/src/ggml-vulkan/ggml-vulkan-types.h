@@ -575,6 +575,12 @@ static constexpr std::initializer_list<ggml_op> topk_moe_sigmoid_norm_bias{ GGML
                                                                             GGML_OP_RESHAPE,  GGML_OP_SUM_ROWS, NormOp,
                                                                             GGML_OP_DIV,      GGML_OP_RESHAPE };
 
+static constexpr std::initializer_list<ggml_op> topk_moe_sigmoid_norm_eps{ GGML_OP_UNARY,    GGML_OP_RESHAPE,  GGML_OP_ADD,
+                                                                            GGML_OP_ARGSORT,  GGML_OP_VIEW,     GGML_OP_GET_ROWS,
+                                                                            GGML_OP_RESHAPE,  GGML_OP_SUM_ROWS, GGML_OP_SCALE,
+                                                                            GGML_OP_DIV,      GGML_OP_RESHAPE };
+
+
 template <ggml_op NormOp>
 static constexpr std::initializer_list<ggml_op> topk_moe_sqrt_softplus_norm_bias{ GGML_OP_UNARY,    GGML_OP_SQRT,
                                                                                   GGML_OP_RESHAPE,  GGML_OP_ADD,
@@ -1072,6 +1078,15 @@ struct vk_device_struct {
     vk_pipeline pipeline_snake_f32;
     vk_pipeline pipeline_snake_f16;
     vk_pipeline pipeline_snake_bf16;
+    vk_pipeline pipeline_l2_clip;
+    vk_pipeline pipeline_controller_gate;
+    vk_pipeline pipeline_short_conv;
+    vk_pipeline pipeline_short_conv_history_store;
+    vk_pipeline pipeline_short_conv_history_result;
+    vk_pipeline pipeline_short_conv_history_fused;
+    vk_pipeline pipeline_situ;
+    vk_pipeline pipeline_rel_bias;
+    vk_pipeline pipeline_residual_gate_f32;
     vk_pipeline pipeline_pool1d_f32;
     vk_pipeline pipeline_pool1d_subgroup_f32;
     vk_pipeline pipeline_pool2d_f32;
@@ -1135,6 +1150,18 @@ struct vk_device_struct {
     ggml_backend_buffer_type buffer_type;
 
     bool disable_fusion;
+    bool enable_router_eps_fusion;
+    bool enable_l2_clip_fusion;
+    bool enable_nvfp4_id_packed;
+    uint32_t nvfp4_id_rows = 0;
+    int nvfp4_id_wg = -1;
+    bool enable_controller_fusion = false;
+    uint32_t controller_lanes = 16;
+    bool enable_short_conv_fusion;
+    int short_conv_history_mode = 0;
+    bool enable_situ_fusion;
+    bool enable_rel_bias_fusion;
+    bool enable_residual_gate_fusion;
     std::atomic<bool> fusion_stats_enabled {false};
     std::mutex fusion_mutex;
     std::map<std::string, uint64_t> fusion_counts;
@@ -1513,12 +1540,13 @@ struct ggml_backend_vk_context {
     // Bitmask of which fused ops need to write an intermediate value to memory.
     // Bit 'i' means nodes[start_of_fusion + i] writes to memory.
     // If there's no fusion, bit 0 is still set.
-    int fused_ops_write_mask {};
+    uint64_t fused_ops_write_mask {};
     topk_moe_mode fused_topk_moe_mode {};
     bool fused_topk_moe_scale {};
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    bool fused_residual_gate {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER

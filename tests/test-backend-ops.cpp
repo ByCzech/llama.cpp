@@ -4900,6 +4900,162 @@ struct test_unary_scale_fusion : public test_case {
     }
 };
 
+struct test_l2_clip_fuse : public test_case {
+    const int mode;
+    explicit test_l2_clip_fuse(int mode) : mode(mode) {}
+    std::string op_desc(ggml_tensor *) override { return "L2_CLIP_FUSE"; }
+    std::string vars() override { return VARS_TO_STR1(mode); }
+    bool run_whole_graph() override { return true; }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, mode == 2 ? 16 : 128, 24, mode == 1 ? 3 : 1);
+        if (mode == 2) {
+            x = ggml_mul(ctx, x, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 16, 24));
+        }
+        auto * norm = ggml_l2_norm(ctx, x, 1.5f);
+        auto * out = ggml_scale(ctx, norm, mode == 4 ? 1.0f : 1.5f);
+        return mode == 3 ? ggml_add(ctx, out, norm) : out;
+    }
+};
+
+struct test_short_conv_fuse : public test_case {
+    const int mode;
+    explicit test_short_conv_fuse(int mode) : mode(mode) {}
+    std::string op_desc(ggml_tensor *) override { return "SHORT_CONV_FUSE"; }
+    std::string vars() override { return VARS_TO_STR1(mode); }
+    bool run_whole_graph() override { return true; }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int taps = mode == 3 ? 3 : 4;
+        auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, mode == 1 ? taps+1 : taps, 2304, 1);
+        auto * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, taps, 2304);
+        auto * conv = ggml_ssm_conv(ctx, x, w);
+        auto * res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2304, conv->ne[1]);
+        auto * sum = ggml_reshape_2d(ctx, conv, 2304, conv->ne[1]);
+        if (mode == 4) {
+            auto * dynamic = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, taps, 24, 1);
+            for (int lag = 0; lag < taps; ++lag) {
+                auto * tap = ggml_view_3d(ctx, dynamic, 1, 24, 1, dynamic->nb[1], dynamic->nb[2], lag*sizeof(float));
+                auto * window = ggml_view_3d(ctx, x, 1, 2304, 1, x->nb[1], x->nb[2], (taps-1-lag)*sizeof(float));
+                window = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_transpose(ctx, window)), 96, 24, 1);
+                sum = ggml_add(ctx, sum, ggml_reshape_2d(ctx, ggml_mul(ctx, window, tap), 2304, 1));
+            }
+        }
+        auto * out = ggml_scale(ctx, ggml_add(ctx, res, sum), 0.4472135955f);
+        return mode == 2 ? ggml_add(ctx, out, ggml_reshape_2d(ctx, conv, 2304, conv->ne[1])) : out;
+    }
+};
+
+struct test_situ_fuse : public test_case {
+    const int mode;
+    explicit test_situ_fuse(int mode) : mode(mode) {}
+    std::string op_desc(ggml_tensor *) override { return "SITU_FUSE"; }
+    std::string vars() override { return VARS_TO_STR1(mode); }
+    bool run_whole_graph() override { return true; }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int w = mode == 1 ? 259 : 512;
+        auto * packed = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2*w, 8, mode == 2 ? 3 : 1);
+        auto * g = ggml_view_3d(ctx, packed, w, packed->ne[1], packed->ne[2], packed->nb[1], packed->nb[2], 0);
+        auto * u = ggml_view_3d(ctx, packed, w, packed->ne[1], packed->ne[2], packed->nb[1], packed->nb[2], w*sizeof(float));
+        auto * gate = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, g, 0.25f)), 4.0f);
+        auto * act = ggml_mul(ctx, gate, ggml_sigmoid(ctx, g));
+        auto * up = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, u, 0.04f)), 25.0f);
+        auto * out = ggml_mul(ctx, act, up);
+        return mode == 3 ? ggml_add(ctx, out, gate) : out;
+    }
+};
+
+struct test_rel_bias_fuse : public test_case {
+    const int mode;
+    explicit test_rel_bias_fuse(int mode) : mode(mode) {}
+    std::string op_desc(ggml_tensor *) override { return "REL_BIAS_FUSE"; }
+    std::string vars() override { return VARS_TO_STR1(mode); }
+    bool run_whole_graph() override { return true; }
+    void initialize_tensors(ggml_context * ctx) override {
+        for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> ids(ggml_nelements(t));
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    ids[i] = i % 128;
+                }
+                ggml_backend_tensor_set(t, ids.data(), 0, ids.size()*sizeof(int32_t));
+            } else if (!ggml_is_view_op(t->op)) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int tokens = mode == 1 ? 4 : 1;
+        const int streams = mode == 1 ? 2 : 1;
+        auto * scores = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 24, tokens);
+        auto * sinks = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 24, tokens);
+        auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 32, tokens);
+        auto * sub = ggml_sub(ctx, scores, sinks);
+        auto * table = ggml_cont(ctx, ggml_permute(ctx, sub, 1, 0, 2, 3));
+        auto * gather = ggml_get_rows(ctx, table, ids);
+        auto * out = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, gather, 24, 32, tokens/streams, streams), 2, 0, 1, 3));
+        return out;
+    }
+};
+
+struct test_residual_gate_fuse : public test_case {
+    const std::string mode;
+
+    explicit test_residual_gate_fuse(std::string mode) : mode(std::move(mode)) {}
+
+    std::string op_desc(ggml_tensor *) override { return "RESIDUAL_GATE_FUSE"; }
+    std::string vars() override { return VARS_TO_STR1(mode); }
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t cols = mode == "producer" ? 2304 : 259;
+        const int64_t rows = mode == "prefill" ? 2 : 1;
+        ggml_tensor * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cols, rows);
+        ggml_tensor * message = ggml_dup_tensor(ctx, input);
+        ggml_tensor * forget = ggml_dup_tensor(ctx, input);
+        ggml_tensor * gain;
+        if (mode == "producer") {
+            auto * weights = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, cols);
+            auto * gate = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 32);
+            gain = ggml_tanh(ctx, ggml_mul_mat(ctx, weights, gate));
+        } else {
+            gain = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, mode == "broadcast" ? 1 : cols, rows);
+        }
+        ggml_tensor * mul_forget = ggml_mul(ctx, forget, input);
+        ggml_tensor * sub = mode == "reverse_sub" ? ggml_sub(ctx, mul_forget, input) : ggml_sub(ctx, input, mul_forget);
+        ggml_tensor * mul_gain = mode == "broadcast" ? ggml_mul(ctx, message, gain) : ggml_mul(ctx, gain, mode == "internal_input" ? sub : message);
+        ggml_tensor * output = ggml_add(ctx, sub, mul_gain);
+        return mode == "shared_intermediate" ? ggml_add(ctx, output, mul_forget) : output;
+    }
+};
+
+struct test_controller_gate_fuse : public test_case {
+    const std::string mode;
+    explicit test_controller_gate_fuse(std::string mode) : mode(std::move(mode)) {}
+    std::string op_desc(ggml_tensor *) override { return "CONTROLLER_GATE_FUSE"; }
+    std::string vars() override { return VARS_TO_STR1(mode); }
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t m = mode == "full" ? 2304 : 259;
+        const int64_t k = mode == "odd_k" ? 31 : 64;
+        const int64_t n = mode == "prefill" ? 3 : 1;
+        auto * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, n);
+        auto * msg = ggml_dup_tensor(ctx, cur);
+        auto * w0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, m);
+        auto * w1 = ggml_dup_tensor(ctx, w0);
+        auto * gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        auto * mm0 = ggml_mul_mat(ctx, w0, gate);
+        auto * mm1 = ggml_mul_mat(ctx, w1, mode == "different_gate" ? ggml_dup_tensor(ctx, gate) : gate);
+        if (mode == "precision") {
+            ggml_prec_set_acc(mm0, GGML_PREC_F32);
+        }
+        auto * gain = ggml_tanh(ctx, mm0);
+        auto * forget = ggml_tanh(ctx, mm1);
+        auto * sub = ggml_sub(ctx, cur, ggml_mul(ctx, forget, cur));
+        auto * out = ggml_add(ctx, sub, ggml_mul(ctx, gain, msg));
+        return mode == "escaping" ? ggml_add(ctx, out, gain) : out;
+    }
+};
+
 // SNAKE activation fusion: y = x + sin(a*x)^2 * inv_b
 // CUDA backend matches the naive 5-op chain (mul, sin, sqr, mul, add)
 // and dispatches a single fused kernel.
@@ -7842,6 +7998,14 @@ struct test_mul_mat_id_fusion : public test_case {
         GGML_UNUSED(t);
         return "MUL_MAT_ID_FUSION";
     }
+};
+
+// Exercise the Inkling-shaped NVFP4 expert matvec, including the existing
+// weight multiplication epilogue and a partial output-row workgroup.
+struct test_nvfp4_id_packed : public test_mul_mat_id_fusion {
+    test_nvfp4_id_packed(int64_t m, int64_t n, int64_t k, bool broadcast, bool mul)
+        : test_mul_mat_id_fusion(GGML_TYPE_NVFP4, GGML_TYPE_F32, 9, 8, broadcast, m, n, k, 1, mul) {}
+    std::string op_desc(ggml_tensor *) override { return "NVFP4_ID_PACKED"; }
 };
 
 struct test_mul_mat_id_shared : public test_case {
@@ -13249,6 +13413,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_SIGMOID, GGML_TYPE_F32, { 256, 16, 1, 1 }, 0.25f, 0.0f, 2.0f, 0.0f, "lower"));
 
     // SNAKE activation fusion: x + sin(a*x)^2 * inv_b
+    for (int mode = 0; mode < 5; ++mode) {
+        test_cases.emplace_back(new test_l2_clip_fuse(mode));
+    }
+    for (int mode = 0; mode < 5; ++mode) {
+        test_cases.emplace_back(new test_short_conv_fuse(mode));
+    }
+    for (int mode = 0; mode < 4; ++mode) {
+        test_cases.emplace_back(new test_situ_fuse(mode));
+    }
+    for (int mode = 0; mode < 2; ++mode) {
+        test_cases.emplace_back(new test_rel_bias_fuse(mode));
+    }
+    for (const char * mode : {"full", "tail", "odd_k", "prefill", "different_gate", "precision", "escaping"}) {
+        test_cases.emplace_back(new test_controller_gate_fuse(mode));
+    }
+    for (const char * mode : {"exact", "producer", "reverse_sub", "internal_input", "shared_intermediate", "broadcast", "prefill"}) {
+        test_cases.emplace_back(new test_residual_gate_fuse(mode));
+    }
+
     for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
         test_cases.emplace_back(new test_snake_fuse(type, {   5,   7, 1, 1}));   // primes sub-block
         test_cases.emplace_back(new test_snake_fuse(type, {  33,  32, 1, 1}));   // boundary
@@ -14874,6 +15057,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_w4a8(GGML_TYPE_NVFP4, GGML_TYPE_F32, 64, 16, 512));
     test_cases.emplace_back(new test_mul_mat_w4a4(GGML_TYPE_NVFP4, GGML_TYPE_F32, 32,  1, 256));
     test_cases.emplace_back(new test_mul_mat_w4a4(GGML_TYPE_NVFP4, GGML_TYPE_F32, 32, 32, 256));
+    test_cases.emplace_back(new test_nvfp4_id_packed(65, 1, 64, false, false));
+    test_cases.emplace_back(new test_nvfp4_id_packed(2304, 1, 1152, false, true));
+    test_cases.emplace_back(new test_nvfp4_id_packed(257, 1, 1152, true, false));
+    test_cases.emplace_back(new test_nvfp4_id_packed(65, 3, 128, false, true));
     test_cases.emplace_back(new test_mul_mat_id_w4a8(GGML_TYPE_NVFP4, GGML_TYPE_F32, 8, 2, false, 32, 32, 256));
     test_cases.emplace_back(new test_mul_mat_id_w4a8(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4, 2, true,  64, 16, 256));
     test_cases.emplace_back(new test_mul_mat_id_w4a4(GGML_TYPE_NVFP4, GGML_TYPE_F32, 8, 2, false, 32, 32, 256));
@@ -17195,6 +17382,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // sigmoid scoring always ranks a selection bias (GLM, DeepSeek-V2/V3.2)
     for (float scale_w : {0.0f, 2.0f}) {
         test_cases.emplace_back(new test_topk_moe({8, 22, 1, 1}, 4, true, true, GATING_FUNC_SIGMOID, scale_w, 1, true));
+        test_cases.emplace_back(new test_topk_moe({128, 1, 1, 1}, 8, true, true, GATING_FUNC_SIGMOID, scale_w, 1, true));
+        test_cases.emplace_back(new test_topk_moe({128, 8, 1, 1}, 8, true, true, GATING_FUNC_SIGMOID, scale_w, 1, true));
         test_cases.emplace_back(new test_topk_moe({384,  1, 1, 1}, 6, true, true, GATING_FUNC_SIGMOID, scale_w, 1, true));
     }
 

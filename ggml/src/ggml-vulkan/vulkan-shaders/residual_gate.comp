@@ -1,0 +1,22 @@
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0) readonly  buffer Input   { float input_values[]; };
+layout(binding = 1) readonly  buffer Forget  { float forget_values[]; };
+layout(binding = 2) readonly  buffer Gain    { float gain_values[]; };
+layout(binding = 3) readonly  buffer Message { float message_values[]; };
+layout(binding = 4) writeonly buffer Output  { float output_values[]; };
+layout(push_constant) uniform Parameters { uint count; } p;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= p.count) {
+        return;
+    }
+
+    const float input_value = input_values[i];
+    // Preserve the rounding of the separate multiply, subtract and add nodes.
+    precise float value = (input_value - forget_values[i] * input_value) + gain_values[i] * message_values[i];
+    output_values[i] = value;
+}

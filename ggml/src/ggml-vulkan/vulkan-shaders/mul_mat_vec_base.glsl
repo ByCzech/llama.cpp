@@ -254,6 +254,7 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
 }
 #endif
 
+#ifdef MMV_SMALL_K_ROW_GROUPS
 // Each row group uses num_blocks_per_row groups of 16 threads. Its row offset is rs = ix / num_blocks_per_row.
 // temp[j][n] holds the partial sum of the row rs + n*row_groups. Move it to the slot of that row and reduce.
 #define MMV_MOVE_ROW_GROUPS(G)                                                       \
@@ -293,3 +294,4 @@ uint mmv_row_groups(const uint num_blocks_per_row, const uint it_size, const uin
     }
     return 1;
 }
+#endif // MMV_SMALL_K_ROW_GROUPS

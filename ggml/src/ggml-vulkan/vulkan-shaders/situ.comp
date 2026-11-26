@@ -1,0 +1,25 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Parameters { uint v[24]; uint off[8]; } p;
+layout(binding = 0) readonly buffer G { float g[]; };
+layout(binding = 1) readonly buffer U { float u[]; };
+layout(binding = 7) writeonly buffer D { float d[]; };
+// Same tanh implementation as unary.comp.
+float ggml_tanh(float x) {
+    return 1.0 - 2.0 / (exp(2.0 * x) + 1.0);
+}
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.v[0]) {
+        return;
+    }
+    uint col = i % p.v[1], row = i / p.v[1] % p.v[2];
+    uint plane = i / p.v[1] / p.v[2] % p.v[3];
+    uint batch = i / p.v[1] / p.v[2] / p.v[3];
+    float gv = g[p.off[0] + col + row * p.v[4] + plane * p.v[5] + batch * p.v[6]];
+    float uv = u[p.off[1] + col + row * p.v[7] + plane * p.v[8] + batch * p.v[9]];
+    precise float gate = ggml_tanh(gv * uintBitsToFloat(p.v[10])) * uintBitsToFloat(p.v[11]);
+    precise float up = ggml_tanh(uv * uintBitsToFloat(p.v[12])) * uintBitsToFloat(p.v[13]);
+    precise float act = gate * (1.0 / (1.0 + exp(-gv)));
+    d[p.off[7] + i] = act * up;
+}
