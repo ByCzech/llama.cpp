@@ -171,9 +171,12 @@ static bool server_prepare_params(common_params & params, server_role_type role_
 }
 
 // the API of every server; a router points the handlers in routes at its proxies before calling this
-static void server_register_routes(server_http_context & ctx_http, server_routes & routes) {
+static void server_register_routes(server_http_context & ctx_http, server_routes & routes, bool is_router_server) {
     ctx_http.get ("/health",                   ex_wrapper(routes.get_health)); // public endpoint (no API key check)
     ctx_http.get ("/v1/health",                ex_wrapper(routes.get_health)); // public endpoint (no API key check)
+    if (!is_router_server) {
+        ctx_http.get("/tllama/memory", ex_wrapper(routes.get_tllama_memory));
+    }
     ctx_http.get ("/metrics",                  ex_wrapper(routes.get_metrics));
     ctx_http.get ("/props",                    ex_wrapper(routes.get_props));
     ctx_http.post("/props",                    ex_wrapper(routes.post_props));
@@ -555,7 +558,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     ctx_http.get ("/models/sse",           ex_wrapper(models_routes->get_router_models_sse));
     ctx_http.del ("/models",               ex_wrapper(models_routes->del_router_models));
 
-    server_register_routes(ctx_http, routes);
+    server_register_routes(ctx_http, routes, true);
     server_register_stream_routes(ctx_http,
         models_routes->router_stream_get,
         models_routes->router_streams_lookup,
@@ -663,7 +666,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
         return 1;
     }
 
-    server_register_routes(ctx_http, routes);
+    server_register_routes(ctx_http, routes, false);
     server_register_stream_routes(ctx_http,
         server_stream_make_get_handler(),
         server_stream_make_lookup_handler(),

@@ -725,6 +725,19 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
     return cells.seq_pos_max(seq_id);
 }
 
+bool llama_kv_cache::visit_buffers(const llama_memory_buffer_visitor & visitor) const {
+    if (ctxs_bufs.no_alloc) {
+        return false;
+    }
+    for (const auto & entry : ctxs_bufs) {
+        llama_memory_visit_buffer(entry.second.get(), LLAMA_MEMORY_COMPONENT_KV_CACHE, visitor);
+    }
+    for (const auto & entry : attn_rot_bufs) {
+        llama_memory_visit_buffer(entry.second.get(), LLAMA_MEMORY_COMPONENT_KV_CACHE, visitor);
+    }
+    return true;
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() const {
     auto ret = ctxs_bufs.memory_breakdown();
 

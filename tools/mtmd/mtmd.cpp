@@ -2,6 +2,7 @@
 #include "models/models.h"
 #include "mtmd-impl.h"
 #include "mtmd.h"
+#include "mtmd-memory.h"
 #include "mtmd-internal.h"
 #include "mtmd-audio.h"
 #include "mtmd-image.h"
@@ -847,6 +848,7 @@ struct mtmd_context {
     // gen-side reference data of the last encoded chunk (chatterbox), see mtmd_gen_state_set_ref()
     mtmd_gen_ref gen_ref;
 
+    bool memory_no_alloc;
     bool print_timings;
     int n_threads;
     std::string media_marker;
@@ -898,6 +900,7 @@ struct mtmd_context {
                    const llama_model * text_model,
                    const mtmd_context_params & ctx_params,
                    bool no_alloc = false) :
+        memory_no_alloc (no_alloc),
         print_timings   (ctx_params.print_timings),
         n_threads       (ctx_params.n_threads),
         media_marker    (ctx_params.media_marker),
@@ -5350,6 +5353,40 @@ void mtmd_debug_preprocess_audio(mtmd_context * ctx, const std::vector<float> & 
 
 static void stub_log_callback(enum ggml_log_level, const char *, void *) {
     // do nothing
+}
+
+bool mtmd_visit_projectors(const mtmd_context * ctx, const mtmd_memory_projector_visitor & visitor) {
+    if (!ctx || ctx->memory_no_alloc) {
+        return false;
+    }
+    if (ctx->ctx_v) {
+        visitor(ctx->ctx_v.get(), MTMD_MEMORY_ROLE_VISION);
+    }
+    if (ctx->ctx_a) {
+        visitor(ctx->ctx_a.get(), MTMD_MEMORY_ROLE_AUDIO);
+    }
+    if (ctx->ctx_gen_a) {
+        visitor(ctx->ctx_gen_a.get(), MTMD_MEMORY_ROLE_AUDIO_GENERATION);
+    }
+    return true;
+}
+
+bool mtmd_projector_visit_buffers(const mtmd_subcontext * ctx, const llama_memory_buffer_visitor & visitor) {
+    if (!ctx || !ctx->model.buf) {
+        return false;
+    }
+    llama_memory_visit_buffer(ctx->model.buf.get(), LLAMA_MEMORY_COMPONENT_PROJECTOR_WEIGHTS, visitor);
+    if (ctx->backends.sched) {
+        const auto collect = [](ggml_backend_buffer_t buffer, void * user_data) {
+            const auto & visit = *static_cast<const llama_memory_buffer_visitor *>(user_data);
+            visit({buffer, LLAMA_MEMORY_COMPONENT_PROJECTOR_COMPUTE, LLAMA_MEMORY_BACKING_ALLOCATED});
+        };
+        // The scheduler is shared. Report every owner relationship; the collector
+        // deduplicates the same buffer identity before adding its byte size.
+        ggml_backend_sched_visit_buffers(ctx->backends.sched.get(), collect,
+            const_cast<llama_memory_buffer_visitor *>(&visitor));
+    }
+    return true;
 }
 
 mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,

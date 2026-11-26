@@ -436,6 +436,75 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
 
     # Needs non-public ggml{,-backend}-impl.h
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
+
+    add_executable(test-memory-vulkan test-memory-vulkan.cpp)
+    target_link_libraries(test-memory-vulkan PRIVATE ggml)
+    llama_test(test-memory-vulkan)
+
+    add_executable(test-memory-sycl test-memory-sycl.cpp)
+    target_link_libraries(test-memory-sycl PRIVATE ggml)
+    llama_test(test-memory-sycl)
+
+    find_package(Threads REQUIRED)
+    add_executable(test-memory-cuda test-memory-cuda.cpp)
+    target_link_libraries(test-memory-cuda PRIVATE ggml Threads::Threads)
+    llama_test(test-memory-cuda)
+
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        find_package(Python3 COMPONENTS Interpreter QUIET)
+        if (Python3_Interpreter_FOUND)
+            add_test(NAME test-memory-cuda-native
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-memory-cuda-native.py
+                    --compiler ${CMAKE_CXX_COMPILER} --ggml $<TARGET_FILE:ggml> --base $<TARGET_FILE:ggml-base>)
+            set_tests_properties(test-memory-cuda-native PROPERTIES TIMEOUT 240)
+            add_test(NAME test-memory-sycl-native
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-memory-sycl-native.py
+                    --compiler ${CMAKE_CXX_COMPILER} --ggml $<TARGET_FILE:ggml> --base $<TARGET_FILE:ggml-base>)
+            set_tests_properties(test-memory-sycl-native PROPERTIES TIMEOUT 240)
+        endif()
+    endif()
+
+    add_executable(test-memory-record test-memory-record.cpp)
+    target_link_libraries(test-memory-record PRIVATE ggml)
+    llama_test(test-memory-record)
+
+    add_executable(test-memory-allocations test-memory-allocations.cpp)
+    target_link_libraries(test-memory-allocations PRIVATE ggml)
+    llama_test(test-memory-allocations)
+
+    add_executable(test-memory-buffers test-memory-buffers.cpp)
+    target_link_libraries(test-memory-buffers PRIVATE llama)
+    llama_test(test-memory-buffers ARGS ${CMAKE_CURRENT_BINARY_DIR}/test-memory-buffers.gguf)
+
+    add_executable(test-instella-moe test-instella-moe.cpp)
+    target_link_libraries(test-instella-moe PRIVATE llama)
+
+    add_executable(test-memory-weight-storage test-memory-weight-storage.cpp)
+    target_link_libraries(test-memory-weight-storage PRIVATE llama)
+    llama_test(test-memory-weight-storage)
+    if (LLAMA_BUILD_MTMD OR LLAMA_BUILD_TOOLS)
+        find_package(Threads REQUIRED)
+        add_library(test-memory-report-support STATIC
+            ../tools/server/server-memory.cpp
+            ../tools/server/server-memory-locality.cpp
+            ../tools/server/server-memory-weights.cpp
+            ../tools/server/server-memory-snapshot.cpp
+            ../common/json.cpp)
+        target_link_libraries(test-memory-report-support PUBLIC llama mtmd llama-common-base vendor::nlohmann)
+        target_link_libraries(test-memory-buffers PRIVATE test-memory-report-support)
+        target_compile_definitions(test-memory-buffers PRIVATE TLLAMA_TEST_MEMORY_REPORT)
+        add_executable(test-memory-report test-memory-report.cpp)
+        target_link_libraries(test-memory-report PRIVATE test-memory-report-support Threads::Threads)
+        llama_test(test-memory-report)
+        add_executable(test-memory-weight-report test-memory-weight-report.cpp)
+        target_link_libraries(test-memory-weight-report PRIVATE test-memory-report-support)
+        llama_test(test-memory-weight-report)
+        set_tests_properties(test-memory-report PROPERTIES TIMEOUT 30)
+        add_executable(test-memory-snapshot test-memory-snapshot.cpp)
+        target_link_libraries(test-memory-snapshot PRIVATE test-memory-report-support Threads::Threads)
+        llama_test(test-memory-snapshot)
+        set_tests_properties(test-memory-snapshot PROPERTIES TIMEOUT 30)
+    endif()
 endif()
 
 llama_build(test-export-graph-ops.cpp)
