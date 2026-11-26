@@ -1,3 +1,5 @@
+#include <algorithm>
+
 #include "llama.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
@@ -15,6 +17,7 @@
 #endif
 
 #include <cstdio>
+#include <cmath>
 #include <cstring>
 #include <map>
 #include <set>
@@ -487,6 +490,47 @@ static llama_context_ptr context(llama_model * model, bool embeddings = false) {
     return ctx;
 }
 
+static void test_recurrent_nan_reset() {
+    auto data = metadata("qwen35");
+    std::set<ggml_backend_buffer_t> initialized;
+    llama_model_ptr model(llama_model_init_from_user(data.get(), initialize_tensor, &initialized, model_params()));
+    GGML_ASSERT(model);
+    auto ctx = context(model.get());
+    auto batch = llama_batch_init(8, 0, 1);
+    batch.n_tokens = 8;
+    for (int i = 0; i < batch.n_tokens; ++i) {
+        batch.token[i] = 1;
+        batch.pos[i] = i;
+        batch.n_seq_id[i] = 1;
+        batch.seq_id[i][0] = 0;
+        batch.logits[i] = 1;
+    }
+    GGML_ASSERT(llama_decode(ctx.get(), batch) == 0);
+    llama_synchronize(ctx.get());
+    const size_t n_logits = batch.n_tokens * llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const auto * logits = llama_get_logits(ctx.get());
+    const std::vector<float> reference(logits, logits + n_logits);
+    const auto tensors = llama_memory_get_tensors(llama_get_memory(ctx.get()));
+    llama_memory_clear(llama_get_memory(ctx.get()), true);
+    size_t poisoned = 0;
+    for (auto * tensor : tensors) {
+        const std::string name = tensor->name;
+        if (name.find("cache_s_l") == 0 || name.find("cache_r_l") == 0) {
+            ggml_backend_tensor_memset(tensor, 0xff, 0, ggml_nbytes(tensor));
+            ++poisoned;
+        }
+    }
+    GGML_ASSERT(poisoned > 0);
+    GGML_ASSERT(llama_decode(ctx.get(), batch) == 0);
+    logits = llama_get_logits(ctx.get());
+    for (size_t i = 0; i < n_logits; ++i) {
+        GGML_ASSERT(std::isfinite(reference[i]) && std::isfinite(logits[i]));
+        GGML_ASSERT(std::fabs(reference[i] - logits[i]) < 1e-5f);
+    }
+    llama_batch_free(batch);
+    std::puts("recurrent state: NaN reset and request isolation PASSED");
+}
+
 #ifdef TLLAMA_TEST_MEMORY_REPORT
 // Metadata-only registry fixture over real CPU models/contexts. Restore the process-local registry on exit.
 struct cpu_allocation_fixture {
@@ -680,8 +724,8 @@ static void test_lora(llama_model * model) {
     auto * b = ggml_new_tensor_2d(tensors.get(), GGML_TYPE_F32, 2, 64);
     ggml_set_name(a, "blk.0.attn_q.weight.lora_a");
     ggml_set_name(b, "blk.0.attn_q.weight.lora_b");
-    ggml_set_f32(a, 0.01f);
-    ggml_set_f32(b, 0.01f);
+    std::fill_n(ggml_get_data_f32(a), ggml_nelements(a), 0.01f);
+    std::fill_n(ggml_get_data_f32(b), ggml_nelements(b), 0.01f);
     gguf_add_tensor(data.get(), a);
     gguf_add_tensor(data.get(), b);
     FILE * file = std::tmpfile();
@@ -966,6 +1010,7 @@ int main(int argc, char ** argv) {
     for (const auto & arch : {"llama", "qwen35", "bert"}) {
         test_model(arch, argv[1]);
     }
+    test_recurrent_nan_reset();
     test_missing_placement();
 #ifdef TLLAMA_TEST_MEMORY_REPORT
     test_partial_assignment_report();
