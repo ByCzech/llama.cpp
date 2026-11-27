@@ -1079,6 +1079,10 @@ struct vk_device_struct {
     vk_pipeline pipeline_snake_f16;
     vk_pipeline pipeline_snake_bf16;
     vk_pipeline pipeline_l2_clip;
+    vk_pipeline pipeline_inkling_depth_single;
+    vk_pipeline pipeline_inkling_depth_tiles;
+    vk_pipeline pipeline_inkling_depth_softmax;
+    vk_pipeline pipeline_inkling_depth_apply;
     vk_pipeline pipeline_controller_gate;
     vk_pipeline pipeline_short_conv;
     vk_pipeline pipeline_short_conv_history_store;
@@ -1156,6 +1160,7 @@ struct vk_device_struct {
     uint32_t nvfp4_id_rows = 0;
     int nvfp4_id_wg = -1;
     bool enable_controller_fusion = false;
+    int depth_mix_mode = 0;
     uint32_t controller_lanes = 16;
     bool enable_short_conv_fusion;
     int short_conv_history_mode = 0;

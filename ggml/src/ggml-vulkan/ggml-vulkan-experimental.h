@@ -9,6 +9,9 @@ static_assert(sizeof(vk_experimental_constants) == 128);
 struct vk_experimental_plan {
     const char * label = nullptr;
     vk_pipeline pipeline;
+    std::array<vk_pipeline, 2> next_pipelines {};
+    std::array<std::array<uint32_t, 3>, 2> next_groups {};
+    uint32_t scratch_floats = 0;
     std::vector<const ggml_tensor *> members;
     std::array<const ggml_tensor *, 7> inputs {};
     ggml_tensor * output = nullptr;
@@ -419,6 +422,79 @@ static bool vk_exp_rel_bias(ggml_tensor * out, vk_experimental_plan & p) {
     return true;
 }
 
+static bool vk_exp_default_matmul_precision(const ggml_tensor * t) {
+    return ggml_prec_get_acc(t) == GGML_PREC_UNDEFINED &&
+           ggml_prec_get_src(t, 0) == GGML_PREC_UNDEFINED &&
+           ggml_prec_get_src(t, 1) == GGML_PREC_UNDEFINED;
+}
+
+static bool vk_exp_depth_mix(ggml_backend_vk_context * ctx, ggml_tensor * out, vk_experimental_plan & p) {
+    if (!vk_exp_op(out, GGML_OP_MUL_MAT) || !vk_exp_f32(out) || !vk_exp_default_matmul_precision(out) ||
+        out->ne[2] != 1 || out->ne[3] != 1) {
+        return false;
+    }
+    const auto * sm = out->src[0];
+    const auto * copy = out->src[1];
+    if (!vk_exp_op(sm, GGML_OP_SOFT_MAX) || !vk_exp_f32(sm) || sm->src[1] || sm->src[2] ||
+        ggml_get_op_params_f32(sm, 1) != 0.0f || !vk_exp_op(copy, GGML_OP_CONT) ||
+        !vk_exp_f32(copy) || !vk_exp_op(copy->src[0], GGML_OP_TRANSPOSE)) {
+        return false;
+    }
+    const auto * trans = copy->src[0];
+    const auto * scores = sm->src[0];
+    const auto * states = trans->src[0];
+    if (!vk_exp_op(scores, GGML_OP_MUL_MAT) || !vk_exp_f32(scores) || !vk_exp_default_matmul_precision(scores) ||
+        scores->src[0] != states || !vk_exp_op(states, GGML_OP_CONCAT) || !vk_exp_f32(states) ||
+        ggml_get_op_params_i32(states, 0) != 1) {
+        return false;
+    }
+    const auto * stack = states->src[0];
+    const auto * cur = states->src[1];
+    const auto * query = scores->src[1];
+    const auto width = states->ne[0];
+    const auto rows = states->ne[1];
+    if (!vk_exp_f32(stack) || !vk_exp_f32(cur) || !vk_exp_f32(query) || !vk_exp_op(cur, GGML_OP_RMS_NORM) ||
+        width > 4096 || rows < 2 || rows > 16 || states->ne[2] != 1 || states->ne[3] != 1 ||
+        stack->ne[0] != width || stack->ne[1] != rows - 1 || !ggml_is_matrix(stack) ||
+        cur->ne[0] != width || !ggml_is_vector(cur) || query->ne[0] != width ||
+        !ggml_is_matrix(query) || query->ne[1] > 4 ||
+        scores->ne[0] != rows || scores->ne[1] != query->ne[1] || !ggml_are_same_shape(sm, scores) ||
+        copy->ne[0] != rows || copy->ne[1] != width || out->ne[0] != query->ne[1] || out->ne[1] != width) {
+        return false;
+    }
+
+    const float scale = ggml_get_op_params_f32(sm, 0);
+    if (!std::isfinite(scale) || scale <= 0.0f) {
+        return false;
+    }
+    const uint32_t q = query->ne[1];
+    const uint32_t tiles = (width + 255) / 256;
+    p.members = {states, scores, sm, trans, copy, out};
+    p.inputs[0] = stack;
+    p.inputs[1] = cur;
+    p.inputs[2] = query;
+    p.pc.value[0] = width;
+    p.pc.value[1] = rows;
+    p.pc.value[2] = q;
+    p.pc.value[3] = tiles;
+    p.pc.value[4] = vk_exp_float(scale);
+    const auto & device = ctx->device;
+    if (device->depth_mix_mode == 3) {
+        p.pipeline = device->pipeline_inkling_depth_tiles;
+        p.groups = {tiles, uint32_t(rows), q};
+        p.next_pipelines = {device->pipeline_inkling_depth_softmax, device->pipeline_inkling_depth_apply};
+        p.next_groups[0] = {q, 1, 1};
+        p.next_groups[1] = {tiles, q, 1};
+        p.scratch_floats = q * rows * (tiles + 1);
+        p.label = "INKLING_DEPTH_V3";
+    } else {
+        p.pipeline = device->pipeline_inkling_depth_single;
+        p.groups = {q, 1, 1};
+        p.label = "INKLING_DEPTH_SINGLE";
+    }
+    return true;
+}
+
 static bool vk_exp_reorderable_gap(const ggml_tensor * t) {
     if (ggml_op_is_empty(t->op)) {
         return true;
@@ -462,7 +538,7 @@ static std::map<int, vk_experimental_plan> ggml_vk_experimental_plans(
     return plans;
 #endif
     if (ctx->device->disable_fusion ||
-        (!ctx->device->enable_l2_clip_fusion &&
+        (!ctx->device->enable_l2_clip_fusion && !ctx->device->depth_mix_mode &&
          !ctx->device->enable_controller_fusion && !ctx->device->enable_short_conv_fusion &&
          !ctx->device->enable_situ_fusion &&
          !ctx->device->enable_rel_bias_fusion)) {
@@ -474,6 +550,9 @@ static std::map<int, vk_experimental_plan> ggml_vk_experimental_plans(
         p.output = graph->nodes[end];
         if (ctx->device->enable_l2_clip_fusion && vk_exp_l2_clip(graph, end, p.output, p)) {
             p.pipeline = ctx->device->pipeline_l2_clip;
+        }
+        if (!p.label && ctx->device->depth_mix_mode) {
+            vk_exp_depth_mix(ctx, p.output, p);
         }
         if (!p.label && ctx->device->enable_controller_fusion) {
             vk_exp_controller(ctx, p.output, p);
@@ -531,6 +610,14 @@ static std::map<int, vk_experimental_plan> ggml_vk_experimental_plans(
         for (int k = 0; k < 3; ++k) {
             safe &= p.groups[k] > 0 && p.groups[k] <= limits.maxComputeWorkGroupCount[k];
         }
+        for (size_t stage = 0; stage < p.next_pipelines.size(); ++stage) {
+            if (p.next_pipelines[stage]) {
+                for (int k = 0; k < 3; ++k) {
+                    safe &= p.next_groups[stage][k] > 0 && p.next_groups[stage][k] <= limits.maxComputeWorkGroupCount[k];
+                }
+            }
+        }
+        safe &= size_t(p.scratch_floats) * sizeof(float) <= limits.maxStorageBufferRange;
         if (!safe || limits.maxPerStageDescriptorStorageBuffers < 8 || limits.maxDescriptorSetStorageBuffers < 8) {
             continue;
         }
@@ -591,6 +678,17 @@ static void ggml_vk_dispatch_experimental(ggml_backend_vk_context * ctx, vk_cont
         buffers[k] = ggml_vk_tensor_subbuffer(ctx, p.inputs[k] ? p.inputs[k] : p.inputs[0], true);
     }
     buffers[7] = ggml_vk_tensor_subbuffer(ctx, p.output, true);
+    if (p.scratch_floats) {
+        const size_t scratch_size = size_t(p.scratch_floats) * sizeof(float);
+        if (ctx->prealloc_size_x < scratch_size) {
+            ctx->prealloc_size_x = scratch_size;
+            ggml_vk_preallocate_buffers(ctx, subctx);
+        }
+        if (ctx->prealloc_x_need_sync) {
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+        buffers[6] = {ctx->prealloc_x, 0, scratch_size};
+    }
     auto dispatch = [&](vk_pipeline stage, std::array<uint32_t, 3> groups) {
         ggml_pipeline_request_descriptor_sets(ctx, stage, 1);
         ggml_vk_dispatch_pipeline(ctx, subctx, stage,
@@ -602,4 +700,13 @@ static void ggml_vk_dispatch_experimental(ggml_backend_vk_context * ctx, vk_cont
         // Both dispatches read the same old inputs and write disjoint ranges.
     }
     dispatch(pipeline, p.groups);
+    for (size_t stage = 0; stage < p.next_pipelines.size(); ++stage) {
+        if (p.next_pipelines[stage]) {
+            ggml_vk_sync_buffers(ctx, subctx);
+            dispatch(p.next_pipelines[stage], p.next_groups[stage]);
+        }
+    }
+    if (p.scratch_floats) {
+        ctx->prealloc_x_need_sync = true;
+    }
 }

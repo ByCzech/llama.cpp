@@ -4682,6 +4682,20 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_snake_f16,  "snake_f16",  snake_f16_len,  snake_f16_data,  "main", 4, sizeof(vk_op_snake_push_constants), {256, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_snake_bf16, "snake_bf16", snake_bf16_len, snake_bf16_data, "main", 4, sizeof(vk_op_snake_push_constants), {256, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_l2_clip, "l2_clip", l2_clip_len, l2_clip_data, "main", 8, 128, {1, 1, 1}, {}, 1);
+    if (device->subgroup_arithmetic && device->properties.limits.maxComputeWorkGroupInvocations >= 256 &&
+        device->properties.limits.maxComputeWorkGroupSize[0] >= 256) {
+        if (device->depth_mix_mode == 1) {
+            ggml_vk_create_pipeline(device, device->pipeline_inkling_depth_single, "inkling_depth_single",
+                inkling_depth_single_len, inkling_depth_single_data, "main", 8, 128, {1, 1, 1}, {}, 1);
+        } else if (device->depth_mix_mode == 3) {
+            ggml_vk_create_pipeline(device, device->pipeline_inkling_depth_tiles, "inkling_depth_tiles",
+                inkling_depth_tiles_len, inkling_depth_tiles_data, "main", 8, 128, {1, 1, 1}, {}, 1);
+            ggml_vk_create_pipeline(device, device->pipeline_inkling_depth_softmax, "inkling_depth_softmax",
+                inkling_depth_softmax_len, inkling_depth_softmax_data, "main", 8, 128, {1, 1, 1}, {}, 1);
+            ggml_vk_create_pipeline(device, device->pipeline_inkling_depth_apply, "inkling_depth_apply",
+                inkling_depth_apply_len, inkling_depth_apply_data, "main", 8, 128, {1, 1, 1}, {}, 1);
+        }
+    }
     if (device->enable_controller_fusion && device->properties.limits.maxComputeWorkGroupInvocations >= 128 &&
         device->properties.limits.maxComputeWorkGroupSize[0] >= 128) {
         const bool clustered = device->subgroup_arithmetic && device->subgroup_clustered &&
@@ -6291,6 +6305,13 @@ vk_device ggml_vk_get_device(size_t idx) {
                     device->nvfp4_id_wg == DMMV_WG_SIZE_SUBGROUP ? "subgroup" : "auto");
         }
 
+        if (const char * depth_mix = getenv("GGML_VK_INKLING_DEPTH_MIX")) {
+            if (!strcmp(depth_mix, "single")) {
+                device->depth_mix_mode = 1;
+            } else if (!strcmp(depth_mix, "v3")) {
+                device->depth_mix_mode = 3;
+            }
+        }
         device->enable_controller_fusion = getenv("GGML_VK_ENABLE_CONTROLLER_FUSION") != nullptr;
         if (const char * lanes = getenv("GGML_VK_CONTROLLER_LANES")) {
             if (!strcmp(lanes, "8") || !strcmp(lanes, "16") || !strcmp(lanes, "32")) {

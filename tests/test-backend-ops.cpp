@@ -5027,6 +5027,34 @@ struct test_residual_gate_fuse : public test_case {
     }
 };
 
+struct test_inkling_depth_mix : public test_case {
+    const int64_t width;
+    const int64_t rows;
+    const int64_t queries;
+    const int64_t tokens;
+    const bool shared;
+
+    test_inkling_depth_mix(int64_t width, int64_t rows, int64_t queries, int64_t tokens = 1, bool shared = false)
+        : width(width), rows(rows), queries(queries), tokens(tokens), shared(shared) {}
+    std::string op_desc(ggml_tensor *) override { return "INKLING_DEPTH_MIX"; }
+    std::string vars() override { return VARS_TO_STR5(width, rows, queries, tokens, shared); }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * stack = ggml_rms_norm(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, rows - 1, tokens), 1e-6f);
+        auto * cur = ggml_rms_norm(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, 1, tokens), 1e-6f);
+        auto * states = ggml_concat(ctx, stack, cur, 1);
+        auto * query = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, queries);
+        if (tokens > 1) {
+            query = ggml_repeat(ctx, query, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, queries, tokens));
+        }
+        auto * scores = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, states, query), nullptr, 1.0f/sqrtf(width), 0.0f);
+        auto * out = ggml_mul_mat(ctx, scores, ggml_cont(ctx, ggml_transpose(ctx, states)));
+        return shared ? ggml_add(ctx, out, ggml_mul_mat(ctx, scores, ggml_cont(ctx, ggml_transpose(ctx, states)))) : out;
+    }
+};
+
 struct test_controller_gate_fuse : public test_case {
     const std::string mode;
     explicit test_controller_gate_fuse(std::string mode) : mode(std::move(mode)) {}
@@ -13425,6 +13453,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int mode = 0; mode < 2; ++mode) {
         test_cases.emplace_back(new test_rel_bias_fuse(mode));
     }
+    test_cases.emplace_back(new test_inkling_depth_mix(2304, 5, 3));
+    test_cases.emplace_back(new test_inkling_depth_mix(2304, 8, 4));
+    test_cases.emplace_back(new test_inkling_depth_mix(259, 2, 1));
+    test_cases.emplace_back(new test_inkling_depth_mix(259, 5, 3, 2));
+    test_cases.emplace_back(new test_inkling_depth_mix(259, 5, 3, 1, true));
     for (const char * mode : {"full", "tail", "odd_k", "prefill", "different_gate", "precision", "escaping"}) {
         test_cases.emplace_back(new test_controller_gate_fuse(mode));
     }

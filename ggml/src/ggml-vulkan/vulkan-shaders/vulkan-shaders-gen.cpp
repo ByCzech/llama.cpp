@@ -825,6 +825,10 @@ void process_shaders() {
 
     string_to_spv("snake_f32",  "snake.comp", {{"DATA_A_F32", "1"},  {"A_TYPE", "float"},     {"D_TYPE", "float"}});
     string_to_spv("l2_clip", "l2_clip.comp", {});
+    string_to_spv("inkling_depth_single", "inkling_depth_mix.comp", {{"DEPTH_STAGE", "0"}});
+    string_to_spv("inkling_depth_tiles", "inkling_depth_mix.comp", {{"DEPTH_STAGE", "1"}});
+    string_to_spv("inkling_depth_softmax", "inkling_depth_mix.comp", {{"DEPTH_STAGE", "2"}});
+    string_to_spv("inkling_depth_apply", "inkling_depth_mix.comp", {{"DEPTH_STAGE", "3"}});
     string_to_spv("controller_gate", "controller_gate.comp", {{"USE_SUBGROUP", "0"}});
     string_to_spv("controller_gate_subgroup", "controller_gate.comp", {{"USE_SUBGROUP", "1"}});
     string_to_spv("short_conv", "short_conv.comp", {});

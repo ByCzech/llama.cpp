@@ -1,0 +1,132 @@
+#version 450
+#if DEPTH_STAGE == 0 || DEPTH_STAGE == 1
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+
+#if DEPTH_STAGE == 2
+layout(local_size_x = 16) in;
+#else
+layout(local_size_x = 256) in;
+#endif
+
+layout(push_constant) uniform Parameters { uint v[24]; uint off[8]; } p;
+layout(binding = 0) readonly buffer Stack { float stack[]; };
+layout(binding = 1) readonly buffer Current { float current[]; };
+layout(binding = 2) readonly buffer Query { float query[]; };
+layout(binding = 6) buffer Scratch { float scratch[]; };
+layout(binding = 7) writeonly buffer Output { float output_data[]; };
+
+float state_value(uint row, uint channel) {
+    return row + 1 == p.v[1] ? current[p.off[1] + channel] :
+        stack[p.off[0] + row * p.v[0] + channel];
+}
+
+uint scores_offset(uint q) {
+    return q * p.v[1] * (p.v[3] + 1);
+}
+
+#if DEPTH_STAGE == 0 || DEPTH_STAGE == 1
+shared float subgroup_sums[256];
+
+float sum_lanes(float v) {
+    v = subgroupAdd(v);
+    if (subgroupElect()) {
+        subgroup_sums[gl_SubgroupID] = v;
+    }
+    barrier();
+    float sum = 0.0;
+    if (gl_LocalInvocationIndex == 0) {
+        for (uint sg = 0; sg < gl_NumSubgroups; ++sg) {
+            sum += subgroup_sums[sg];
+        }
+    }
+    barrier();
+    return sum;
+}
+#endif
+
+#if DEPTH_STAGE == 0 || DEPTH_STAGE == 2
+shared float probs[16];
+
+void normalize(uint lane) {
+    if (lane == 0) {
+        float maximum = probs[0];
+        for (uint row = 1; row < p.v[1]; ++row) {
+            maximum = max(maximum, probs[row]);
+        }
+        float total = 0.0;
+        for (uint row = 0; row < p.v[1]; ++row) {
+            probs[row] = exp(probs[row] - maximum);
+            total += probs[row];
+        }
+        for (uint row = 0; row < p.v[1]; ++row) {
+            probs[row] /= total;
+        }
+    }
+    barrier();
+}
+#endif
+
+void main() {
+    const uint lane = gl_LocalInvocationIndex;
+    const uint width = p.v[0];
+    const uint rows = p.v[1];
+#if DEPTH_STAGE == 0
+    const uint q = gl_WorkGroupID.x;
+    for (uint row = 0; row < rows; ++row) {
+        float dot_product = 0.0;
+        for (uint i = lane; i < width; i += gl_WorkGroupSize.x) {
+            dot_product = fma(state_value(row, i), query[p.off[2] + q * width + i], dot_product);
+        }
+        float sum = sum_lanes(dot_product);
+        if (lane == 0) {
+            probs[row] = sum * uintBitsToFloat(p.v[4]);
+        }
+    }
+    barrier();
+    normalize(lane);
+    for (uint i = lane; i < width; i += gl_WorkGroupSize.x) {
+        float mixed = 0.0;
+        for (uint row = 0; row < rows; ++row) {
+            mixed = fma(probs[row], state_value(row, i), mixed);
+        }
+        output_data[p.off[7] + i * p.v[2] + q] = mixed;
+    }
+#elif DEPTH_STAGE == 1
+    const uint row = gl_WorkGroupID.y;
+    const uint q = gl_WorkGroupID.z;
+    const uint i = gl_WorkGroupID.x * gl_WorkGroupSize.x + lane;
+    const float partial = i < width ? state_value(row, i) * query[p.off[2] + q * width + i] : 0.0;
+    const float sum = sum_lanes(partial);
+    if (lane == 0) {
+        scratch[scores_offset(q) + row * p.v[3] + gl_WorkGroupID.x] = sum;
+    }
+#elif DEPTH_STAGE == 2
+    const uint q = gl_WorkGroupID.x;
+    const uint base = scores_offset(q);
+    if (lane < rows) {
+        float score = 0.0;
+        for (uint tile = 0; tile < p.v[3]; ++tile) {
+            score += scratch[base + lane * p.v[3] + tile];
+        }
+        probs[lane] = score * uintBitsToFloat(p.v[4]);
+    }
+    barrier();
+    normalize(lane);
+    if (lane < rows) {
+        scratch[base + rows * p.v[3] + lane] = probs[lane];
+    }
+#else
+    const uint q = gl_WorkGroupID.y;
+    const uint i = gl_GlobalInvocationID.x;
+    if (i < width) {
+        float mixed = 0.0;
+        const uint base = scores_offset(q) + rows * p.v[3];
+        for (uint row = 0; row < rows; ++row) {
+            mixed = fma(scratch[base + row], state_value(row, i), mixed);
+        }
+        output_data[p.off[7] + i * p.v[2] + q] = mixed;
+    }
+#endif
+}
