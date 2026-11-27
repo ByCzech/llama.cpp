@@ -38,6 +38,7 @@ corpus_files=(
     "$kit/probe.cpp" -L"$bin" -lllama -lggml -lggml-base \
     -o "$stage/inkling-vulkan-qualification-probe"
 
+install -m 0755 -- "$kit/round2.py" "$bin/inkling-v110-round2.py"
 mv -- "$stage/corpus.txt" "$bin/inkling-vulkan-qualification-corpus.txt"
 mv -- "$stage/inkling-vulkan-qualification-probe" "$bin/"
 printf 'Probe: %s\nCorpus: %s\n' "$bin/inkling-vulkan-qualification-probe" "$bin/inkling-vulkan-qualification-corpus.txt"

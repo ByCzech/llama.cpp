@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -191,8 +192,34 @@ static void run(char ** args) {
     const int warm = std::min({depth, actual_batch, static_cast<int>(llama_n_ubatch(ctx))});
     decode(ctx, batch.batch, tokens.data(), 0, warm);
     llama_synchronize(ctx);
+    const bool verify_state = std::getenv("TL_INKLING_VERIFY_STATE") != nullptr;
+    std::vector<uint8_t> saved;
+    if (verify_state) {
+        saved.resize(llama_state_seq_get_size(ctx, 0));
+        if (saved.empty() || llama_state_seq_get_data(ctx, saved.data(), saved.size(), 0) != saved.size()) {
+            throw std::runtime_error("cannot save warmup sequence");
+        }
+    }
     decode(ctx, batch.batch, tokens.data() + warm, warm, 1);
     llama_synchronize(ctx);
+    if (verify_state) {
+        const float * logits = llama_get_logits_ith(ctx, -1);
+        if (!logits) {
+            throw std::runtime_error("missing warmup logits");
+        }
+        const std::vector<float> expected(logits, logits + n_vocab);
+        llama_memory_clear(memory, true);
+        if (llama_state_seq_set_data(ctx, saved.data(), saved.size(), 0) != saved.size() ||
+            llama_memory_seq_pos_max(memory, 0) != warm - 1) {
+            throw std::runtime_error("cannot restore warmup sequence");
+        }
+        decode(ctx, batch.batch, tokens.data() + warm, warm, 1);
+        llama_synchronize(ctx);
+        logits = llama_get_logits_ith(ctx, -1);
+        if (!logits || !std::equal(expected.begin(), expected.end(), logits)) {
+            throw std::runtime_error("warmup logits changed after restoring the sequence");
+        }
+    }
     llama_memory_clear(memory, true);
     llama_synchronize(ctx);
 
@@ -256,6 +283,7 @@ static void run(char ** args) {
         {"n_ctx", llama_n_ctx(ctx)}, {"n_ctx_seq", llama_n_ctx_seq(ctx)}, {"n_batch", actual_batch},
         {"n_ubatch", llama_n_ubatch(ctx)}, {"n_rs_seq", llama_n_rs_seq(ctx)},
         {"prefill_pos", pos_prefill}, {"final_pos", pos_final},
+        {"state_verified", verify_state},
         {"model_sec", model_sec}, {"context_sec", init_sec}, {"prefill_sec", pp_sec}, {"decode_sec", tg_sec},
         {"prefill_tok_s", depth/pp_sec}, {"decode_tok_s", gen/tg_sec}
     }}});
