@@ -1164,7 +1164,7 @@ struct vk_device_struct {
     bool enable_controller_fusion = false;
     int depth_mix_mode = 0;
     bool enable_controller_down = false;
-    uint32_t controller_lanes = 16;
+    uint32_t controller_lanes = 32;
     bool enable_short_conv_fusion;
     int short_conv_history_mode = 0;
     bool enable_situ_fusion;

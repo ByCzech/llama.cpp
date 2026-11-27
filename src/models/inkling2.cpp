@@ -1,6 +1,8 @@
 #include "models.h"
 #include "../llama-memory-hybrid-iswa.h"
 
+#include "ggml-vulkan.h"
+
 #include <cstdlib>
 #include <cstring>
 
@@ -217,7 +219,8 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
         ggml_tensor * state,
         ggml_tensor * history,
         llm_graph_input_rs * inp,
-        int64_t offset) {
+        int64_t offset,
+        bool order_history) {
     const int64_t n_conv       = hparams.n_shortconv_l_cache;
     const int64_t n_channels   = cur->ne[0];
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
@@ -310,7 +313,18 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     const int64_t n_embd_head  = hparams.n_embd_head_k(il);
     const int64_t n_embd_k_gqa = n_embd_head*n_head_kv;
 
-    const bool decode_views = n_tokens == 1 && getenv("LLAMA_INKLING2_DECODE_VIEWS") != nullptr;
+    const auto dev = model.dev_layer(il);
+    const auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    const bool vulkan_layer = reg && std::strcmp(ggml_backend_reg_name(reg), GGML_VK_NAME) == 0;
+
+    const char * history_mode = std::getenv("GGML_VK_SHORT_CONV_HISTORY");
+    const bool history_enabled = history_mode
+        ? (!std::strcmp(history_mode, "ordered") || !std::strcmp(history_mode, "split") || !std::strcmp(history_mode, "fused"))
+        : vulkan_layer;
+    const bool order_history = history_enabled && ubatch.n_seq_tokens == 1 && ubatch.n_seqs == 1 && cparams.n_rs_seq == 0;
+
+    const char * views = std::getenv("LLAMA_INKLING2_DECODE_VIEWS");
+    const bool decode_views = n_tokens == 1 && (views ? std::strcmp(views, "0") != 0 : vulkan_layer);
     auto prepare_rows = [&](ggml_tensor * t) {
         if (!decode_views) {
             return t;
@@ -372,9 +386,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     {
         ggml_tensor * Qcur = build_lora_mm(layer.wq, inputs[0]);
         ggml_tensor * Kcur = convolve(build_lora_mm(layer.wk, inputs[1]), layer.attn_k_conv,
-                is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]), state, history, recr, 0);
+                is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]), state, history, recr, 0, order_history);
         ggml_tensor * Vcur = convolve(build_lora_mm(layer.wv, inputs[2]), layer.attn_v_conv,
-                is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]), state, history, recr, n_embd_k_gqa);
+                is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]), state, history, recr, n_embd_k_gqa, order_history);
         ggml_tensor * Rcur = build_lora_mm(layer.attn_rel, inputs[0]);
 
         Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens), layer.attn_q_clip, hparams.f_qk_clip);
@@ -418,7 +432,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 Qcur, Kcur, Vcur, bias, sinks, 1.0f/sqrtf(n_embd_head), il);
 
         cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
-        cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);
+        cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa, order_history);
         cb(cur, "attn_out", il);
     }
 
@@ -455,7 +469,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             nullptr,
             layer.ffn_gate_up_exps);
 
-    cur = convolve(cur, layer.ffn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa + n_embd);
+    cur = convolve(cur, layer.ffn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa + n_embd, order_history);
     cb(cur, "ffn_out", il);
 
     cur = ggml_add(ctx0, ffn_inp, cur);

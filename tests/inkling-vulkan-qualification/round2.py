@@ -22,8 +22,9 @@ DEPTH_MIX = "GGML_VK_INKLING_DEPTH_MIX"
 CONTROLLER = {"GGML_VK_ENABLE_INKLING_CONTROLLER_DOWN": "1"}
 VIEWS = {"LLAMA_INKLING2_DECODE_VIEWS": "1"}
 BIAS = {"GGML_VK_ENABLE_INDEXED_BIAS": "1"}
+BASELINE = {DEPTH_MIX: "off", **dict.fromkeys((*CONTROLLER, *VIEWS, *BIAS), "0")}
 PROFILES = {
-    "baseline": {},
+    "baseline": BASELINE,
     "depth-single": {DEPTH_MIX: "single"},
     "depth-v3": {DEPTH_MIX: "v3"},
     "controller-down": CONTROLLER,
@@ -248,7 +249,7 @@ def main():
         "threads": args.threads, "batch": args.batch, "ubatch": args.ubatch, "ctx_size": args.ctx_size,
         "cache_k": "f16", "cache_v": "f16", "flash_attn": "on",
         "profile_dispatches": args.profile_dispatches, "verify_state": args.verify_state,
-        "overrides": {name: {**common, **PROFILES[name]} for name in variants},
+        "overrides": {name: {**common, **BASELINE, **PROFILES[name]} for name in variants},
         "runs": [],
     }
 

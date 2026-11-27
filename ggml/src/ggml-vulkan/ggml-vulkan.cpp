@@ -5243,6 +5243,11 @@ static bool ggml_vk_integer_dot_broken(vk::DriverId driver_id, uint32_t device_i
     return driver_id == vk::DriverId::eMesaTurnip && (device_id >> 24) == 6;
 }
 
+static bool ggml_vk_enabled_by_default(const char * name) {
+    const char * value = getenv(name);
+    return !value || strcmp(value, "0") != 0;
+}
+
 vk_device ggml_vk_get_device(size_t idx) {
     VK_LOG_DEBUG("ggml_vk_get_device(" << idx << ")");
 
@@ -6291,7 +6296,7 @@ vk_device ggml_vk_get_device(size_t idx) {
                                  (device->subgroup_size == 32 && device->coopmat_support_16x16x16_f32acc && (getenv("GGML_VK_FORCE_XE_FA") != nullptr)));
 #endif
 
-        device->enable_nvfp4_id_packed = getenv("GGML_VK_ENABLE_NVFP4_ID_PACKED") != nullptr;
+        device->enable_nvfp4_id_packed = ggml_vk_enabled_by_default("GGML_VK_ENABLE_NVFP4_ID_PACKED");
         if (const char * rows = getenv("GGML_VK_NVFP4_ID_ROWS")) {
             if (!strcmp(rows, "1") || !strcmp(rows, "2") || !strcmp(rows, "4") || !strcmp(rows, "8")) {
                 device->nvfp4_id_rows = uint32_t(rows[0] - '0');
@@ -6315,15 +6320,14 @@ vk_device ggml_vk_get_device(size_t idx) {
                     device->nvfp4_id_wg == DMMV_WG_SIZE_SUBGROUP ? "subgroup" : "auto");
         }
 
-        if (const char * depth_mix = getenv("GGML_VK_INKLING_DEPTH_MIX")) {
-            if (!strcmp(depth_mix, "single")) {
-                device->depth_mix_mode = 1;
-            } else if (!strcmp(depth_mix, "v3")) {
-                device->depth_mix_mode = 3;
-            }
+        const char * depth_mix = getenv("GGML_VK_INKLING_DEPTH_MIX");
+        if (!depth_mix || !strcmp(depth_mix, "v3")) {
+            device->depth_mix_mode = 3;
+        } else if (!strcmp(depth_mix, "single")) {
+            device->depth_mix_mode = 1;
         }
-        device->enable_controller_down = getenv("GGML_VK_ENABLE_INKLING_CONTROLLER_DOWN") != nullptr;
-        device->enable_controller_fusion = getenv("GGML_VK_ENABLE_CONTROLLER_FUSION") != nullptr;
+        device->enable_controller_down = ggml_vk_enabled_by_default("GGML_VK_ENABLE_INKLING_CONTROLLER_DOWN");
+        device->enable_controller_fusion = ggml_vk_enabled_by_default("GGML_VK_ENABLE_CONTROLLER_FUSION");
         if (const char * lanes = getenv("GGML_VK_CONTROLLER_LANES")) {
             if (!strcmp(lanes, "8") || !strcmp(lanes, "16") || !strcmp(lanes, "32")) {
                 device->controller_lanes = uint32_t(atoi(lanes));
@@ -6369,19 +6373,18 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->disable_fusion = getenv("GGML_VK_DISABLE_FUSION") != nullptr;
         device->disable_stream_k = getenv("GGML_VK_DISABLE_STREAM_K") != nullptr;
         device->force_stream_k = getenv("GGML_VK_FORCE_STREAM_K") != nullptr;
-        device->enable_router_eps_fusion = getenv("GGML_VK_ENABLE_ROUTER_EPS_FUSION") != nullptr;
-        device->enable_l2_clip_fusion = getenv("GGML_VK_ENABLE_L2_CLIP_FUSION") != nullptr;
-        device->enable_short_conv_fusion = getenv("GGML_VK_ENABLE_SHORT_CONV_FUSION") != nullptr;
-        if (const char * history = getenv("GGML_VK_SHORT_CONV_HISTORY")) {
-            if (!strcmp(history, "split")) {
-                device->short_conv_history_mode = 1;
-            } else if (!strcmp(history, "fused")) {
-                device->short_conv_history_mode = 2;
-            }
+        device->enable_router_eps_fusion = ggml_vk_enabled_by_default("GGML_VK_ENABLE_ROUTER_EPS_FUSION");
+        device->enable_l2_clip_fusion = ggml_vk_enabled_by_default("GGML_VK_ENABLE_L2_CLIP_FUSION");
+        device->enable_short_conv_fusion = ggml_vk_enabled_by_default("GGML_VK_ENABLE_SHORT_CONV_FUSION");
+        const char * history = getenv("GGML_VK_SHORT_CONV_HISTORY");
+        if (!history || !strcmp(history, "fused")) {
+            device->short_conv_history_mode = 2;
+        } else if (!strcmp(history, "split")) {
+            device->short_conv_history_mode = 1;
         }
-        device->enable_situ_fusion = getenv("GGML_VK_ENABLE_SITU_FUSION") != nullptr;
-        device->enable_rel_bias_fusion = getenv("GGML_VK_ENABLE_REL_BIAS_FUSION") != nullptr;
-        device->enable_residual_gate_fusion = getenv("GGML_VK_ENABLE_RESIDUAL_GATE_FUSION") != nullptr;
+        device->enable_situ_fusion = ggml_vk_enabled_by_default("GGML_VK_ENABLE_SITU_FUSION");
+        device->enable_rel_bias_fusion = ggml_vk_enabled_by_default("GGML_VK_ENABLE_REL_BIAS_FUSION");
+        device->enable_residual_gate_fusion = ggml_vk_enabled_by_default("GGML_VK_ENABLE_RESIDUAL_GATE_FUSION");
 
         device->disable_descriptor_reuse = getenv("GGML_VK_DISABLE_DESCRIPTOR_REUSE") != nullptr;
 
@@ -19272,8 +19275,10 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 if ((vk_tensor_offset(op) + op->view_offs) % device->properties.limits.minStorageBufferOffsetAlignment != 0) {
                     return false;
                 }
+                static const bool enable_indexed_bias = ggml_vk_enabled_by_default("GGML_VK_ENABLE_INDEXED_BIAS");
                 if (ggml_flash_attn_ext_bias_is_indexed(op) &&
-                    ((uint64_t)ggml_nelements(op->src[6]) > UINT32_MAX || (uint64_t)ggml_nelements(op->src[7]) > UINT32_MAX)) {
+                    (!enable_indexed_bias || (uint64_t)ggml_nelements(op->src[6]) > UINT32_MAX ||
+                     (uint64_t)ggml_nelements(op->src[7]) > UINT32_MAX)) {
                     return false;
                 }
                 if (const ggml_tensor * kv_rows = op->src[5]) {
