@@ -495,6 +495,55 @@ static bool vk_exp_depth_mix(ggml_backend_vk_context * ctx, ggml_tensor * out, v
     return true;
 }
 
+static bool vk_exp_controller_down(ggml_backend_vk_context * ctx, ggml_tensor * out, vk_experimental_plan & p) {
+    if (!vk_exp_op(out, GGML_OP_MUL_MAT) || !vk_exp_f32(out) || !ggml_is_vector(out) ||
+        !vk_exp_default_matmul_precision(out) || out->ne[0] > 256) {
+        return false;
+    }
+    const auto * weight = out->src[0];
+    const auto * flat = out->src[1];
+    if (!vk_exp_f32(weight) || !ggml_is_matrix(weight) || !vk_exp_op(flat, GGML_OP_RESHAPE) ||
+        !vk_exp_f32(flat) || !ggml_is_vector(flat) || weight->ne[1] != out->ne[0]) {
+        return false;
+    }
+    const auto * norm = flat->src[0];
+    if (!vk_exp_op(norm, GGML_OP_RMS_NORM) || !vk_exp_f32(norm) ||
+        !ggml_is_matrix(norm) || norm->ne[1] != 2 || norm->ne[0] > 4096) {
+        return false;
+    }
+    const auto * cat = norm->src[0];
+    if (!vk_exp_op(cat, GGML_OP_CONCAT) || !vk_exp_f32(cat) || ggml_get_op_params_i32(cat, 0) != 1 ||
+        !ggml_are_same_shape(cat, norm) || flat->ne[0] != 2*norm->ne[0] || weight->ne[0] != flat->ne[0]) {
+        return false;
+    }
+    const auto * a = cat->src[0];
+    const auto * b = cat->src[1];
+    if (!vk_exp_f32(a) || !vk_exp_f32(b) || !ggml_is_vector(a) ||
+        !ggml_are_same_shape(a, b) || a->ne[0] != norm->ne[0]) {
+        return false;
+    }
+    const float eps = ggml_get_op_params_f32(norm, 0);
+    if (!std::isfinite(eps) || eps <= 0.0f) {
+        return false;
+    }
+    const uint32_t width = norm->ne[0];
+    const uint32_t tiles = (width + 255) / 256;
+    p.members = {cat, norm, flat, out};
+    p.inputs[0] = a;
+    p.inputs[1] = b;
+    p.inputs[2] = weight;
+    p.pc.value[0] = width;
+    p.pc.value[2] = vk_exp_float(eps);
+    p.pc.value[4] = tiles;
+    p.pipeline = ctx->device->pipeline_controller_down_stats;
+    p.groups = {tiles, 1, 1};
+    p.next_pipelines[0] = ctx->device->pipeline_controller_down_apply;
+    p.next_groups[0] = {uint32_t(out->ne[0]), 1, 1};
+    p.scratch_floats = 2*tiles;
+    p.label = "INKLING_CONTROLLER_DOWN";
+    return true;
+}
+
 static bool vk_exp_reorderable_gap(const ggml_tensor * t) {
     if (ggml_op_is_empty(t->op)) {
         return true;
@@ -539,7 +588,8 @@ static std::map<int, vk_experimental_plan> ggml_vk_experimental_plans(
 #endif
     if (ctx->device->disable_fusion ||
         (!ctx->device->enable_l2_clip_fusion && !ctx->device->depth_mix_mode &&
-         !ctx->device->enable_controller_fusion && !ctx->device->enable_short_conv_fusion &&
+         !ctx->device->enable_controller_down && !ctx->device->enable_controller_fusion &&
+         !ctx->device->enable_short_conv_fusion &&
          !ctx->device->enable_situ_fusion &&
          !ctx->device->enable_rel_bias_fusion)) {
         return plans;
@@ -553,6 +603,9 @@ static std::map<int, vk_experimental_plan> ggml_vk_experimental_plans(
         }
         if (!p.label && ctx->device->depth_mix_mode) {
             vk_exp_depth_mix(ctx, p.output, p);
+        }
+        if (!p.label && ctx->device->enable_controller_down) {
+            vk_exp_controller_down(ctx, p.output, p);
         }
         if (!p.label && ctx->device->enable_controller_fusion) {
             vk_exp_controller(ctx, p.output, p);

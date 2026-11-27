@@ -5055,6 +5055,29 @@ struct test_inkling_depth_mix : public test_case {
     }
 };
 
+struct test_inkling_controller_down : public test_case {
+    const int64_t width;
+    const int64_t tokens;
+    const bool shared;
+
+    test_inkling_controller_down(int64_t width, int64_t tokens = 1, bool shared = false)
+        : width(width), tokens(tokens), shared(shared) {}
+    std::string op_desc(ggml_tensor *) override { return "INKLING_CONTROLLER_DOWN"; }
+    std::string vars() override { return VARS_TO_STR3(width, tokens, shared); }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * a = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, 1, tokens);
+        auto * b = ggml_dup_tensor(ctx, a);
+        auto * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*width, 64);
+        auto * norm = ggml_rms_norm(ctx, ggml_concat(ctx, a, b, 1), 1e-6f);
+        auto * flat = ggml_reshape_2d(ctx, norm, 2*width, tokens);
+        auto * out = ggml_mul_mat(ctx, w, flat);
+        return shared ? ggml_add(ctx, out, ggml_mul_mat(ctx, ggml_dup_tensor(ctx, w), flat)) : out;
+    }
+};
+
 struct test_controller_gate_fuse : public test_case {
     const std::string mode;
     explicit test_controller_gate_fuse(std::string mode) : mode(std::move(mode)) {}
@@ -13458,6 +13481,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_inkling_depth_mix(259, 2, 1));
     test_cases.emplace_back(new test_inkling_depth_mix(259, 5, 3, 2));
     test_cases.emplace_back(new test_inkling_depth_mix(259, 5, 3, 1, true));
+    test_cases.emplace_back(new test_inkling_controller_down(2304));
+    test_cases.emplace_back(new test_inkling_controller_down(259));
+    test_cases.emplace_back(new test_inkling_controller_down(259, 3));
+    test_cases.emplace_back(new test_inkling_controller_down(259, 1, true));
     for (const char * mode : {"full", "tail", "odd_k", "prefill", "different_gate", "precision", "escaping"}) {
         test_cases.emplace_back(new test_controller_gate_fuse(mode));
     }

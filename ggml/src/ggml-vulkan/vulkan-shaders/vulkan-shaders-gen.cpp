@@ -829,6 +829,10 @@ void process_shaders() {
     string_to_spv("inkling_depth_tiles", "inkling_depth_mix.comp", {{"DEPTH_STAGE", "1"}});
     string_to_spv("inkling_depth_softmax", "inkling_depth_mix.comp", {{"DEPTH_STAGE", "2"}});
     string_to_spv("inkling_depth_apply", "inkling_depth_mix.comp", {{"DEPTH_STAGE", "3"}});
+    string_to_spv("controller_down_stats", "controller_down.comp", {{"DOWN_STAGE", "1"}, {"USE_SUBGROUP", "0"}});
+    string_to_spv("controller_down_stats_subgroup", "controller_down.comp", {{"DOWN_STAGE", "1"}, {"USE_SUBGROUP", "1"}});
+    string_to_spv("controller_down_apply", "controller_down.comp", {{"DOWN_STAGE", "2"}, {"USE_SUBGROUP", "0"}});
+    string_to_spv("controller_down_apply_subgroup", "controller_down.comp", {{"DOWN_STAGE", "2"}, {"USE_SUBGROUP", "1"}});
     string_to_spv("controller_gate", "controller_gate.comp", {{"USE_SUBGROUP", "0"}});
     string_to_spv("controller_gate_subgroup", "controller_gate.comp", {{"USE_SUBGROUP", "1"}});
     string_to_spv("short_conv", "short_conv.comp", {});

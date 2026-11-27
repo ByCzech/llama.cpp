@@ -4696,6 +4696,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 inkling_depth_apply_len, inkling_depth_apply_data, "main", 8, 128, {1, 1, 1}, {}, 1);
         }
     }
+    if (device->enable_controller_down && device->properties.limits.maxComputeWorkGroupInvocations >= 256 &&
+        device->properties.limits.maxComputeWorkGroupSize[0] >= 256) {
+        const bool subgroup = device->subgroup_arithmetic;
+        ggml_vk_create_pipeline(device, device->pipeline_controller_down_stats, "controller_down_stats",
+            subgroup ? controller_down_stats_subgroup_len : controller_down_stats_len,
+            subgroup ? controller_down_stats_subgroup_data : controller_down_stats_data, "main", 8, 128, {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_controller_down_apply, "controller_down_apply",
+            subgroup ? controller_down_apply_subgroup_len : controller_down_apply_len,
+            subgroup ? controller_down_apply_subgroup_data : controller_down_apply_data, "main", 8, 128, {1, 1, 1}, {}, 1);
+    }
     if (device->enable_controller_fusion && device->properties.limits.maxComputeWorkGroupInvocations >= 128 &&
         device->properties.limits.maxComputeWorkGroupSize[0] >= 128) {
         const bool clustered = device->subgroup_arithmetic && device->subgroup_clustered &&
@@ -6312,6 +6322,7 @@ vk_device ggml_vk_get_device(size_t idx) {
                 device->depth_mix_mode = 3;
             }
         }
+        device->enable_controller_down = getenv("GGML_VK_ENABLE_INKLING_CONTROLLER_DOWN") != nullptr;
         device->enable_controller_fusion = getenv("GGML_VK_ENABLE_CONTROLLER_FUSION") != nullptr;
         if (const char * lanes = getenv("GGML_VK_CONTROLLER_LANES")) {
             if (!strcmp(lanes, "8") || !strcmp(lanes, "16") || !strcmp(lanes, "32")) {

@@ -1,0 +1,85 @@
+#version 450
+#if USE_SUBGROUP
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Parameters { uint v[24]; uint off[8]; } p;
+layout(binding = 0) readonly buffer A { float a[]; };
+layout(binding = 1) readonly buffer B { float b[]; };
+layout(binding = 2) readonly buffer W { float w[]; };
+layout(binding = 6) buffer Scratch { vec2 stats[]; };
+layout(binding = 7) writeonly buffer D { float d[]; };
+
+shared vec4 partial[256];
+#if DOWN_STAGE != 1
+shared vec2 scale;
+#endif
+
+// Only lane zero consumes the result. All lanes participate in the reduction.
+vec4 reduce_sum(vec4 value) {
+    const uint lane = gl_LocalInvocationID.x;
+#if USE_SUBGROUP
+    value = subgroupAdd(value);
+    if (subgroupElect()) {
+        partial[gl_SubgroupID] = value;
+    }
+    barrier();
+    value = vec4(0);
+    if (lane == 0) {
+        for (uint i = 0; i < gl_NumSubgroups; ++i) {
+            value += partial[i];
+        }
+    }
+    return value;
+#else
+    partial[lane] = value;
+    barrier();
+    for (uint step = gl_WorkGroupSize.x / 2; step > 0; step >>= 1) {
+        if (lane < step) {
+            partial[lane] += partial[lane + step];
+        }
+        barrier();
+    }
+    return partial[0];
+#endif
+}
+
+vec2 normalization(vec2 sq) {
+    return inversesqrt(sq / float(p.v[0]) + vec2(uintBitsToFloat(p.v[2])));
+}
+
+void main() {
+    const uint width = p.v[0];
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.x;
+#if DOWN_STAGE == 1
+    // One workgroup computes the two norm partials for a channel tile.
+    const uint i = row * gl_WorkGroupSize.x + lane;
+    const vec2 x = i < width ? vec2(a[p.off[0] + i], b[p.off[1] + i]) : vec2(0);
+    const vec4 sums = reduce_sum(vec4(x*x, 0, 0));
+    if (lane == 0) {
+        stats[row] = sums.xy;
+    }
+#else
+    const uint wi = p.off[2] + row * 2 * width;
+    if (lane == 0) {
+        vec2 sq = vec2(0);
+        for (uint i = 0; i < p.v[4]; ++i) {
+            sq += stats[i];
+        }
+        scale = normalization(sq);
+    }
+    barrier();
+    vec2 dot_sum = vec2(0);
+    for (uint i = lane; i < width; i += gl_WorkGroupSize.x) {
+        precise vec2 x = vec2(a[p.off[0] + i], b[p.off[1] + i]) * scale;
+        dot_sum = fma(x, vec2(w[wi + i], w[wi + width + i]), dot_sum);
+    }
+    const vec4 dots = reduce_sum(vec4(dot_sum, 0, 0));
+    if (lane == 0) {
+        d[p.off[7] + row] = dots.x + dots.y;
+    }
+#endif
+}
