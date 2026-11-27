@@ -16941,6 +16941,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_flash_attn_ext_swa(2, 6, 2048, 8, 512, 129));
 
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 2048,   1, 1, 1025));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 2048, 128, 1, 1025));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 1100,   7, 2,   33, false, true, GGML_TYPE_Q8_0));
+
     // sparse mask with large batch size
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
