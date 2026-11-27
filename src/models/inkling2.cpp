@@ -310,9 +310,26 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     const int64_t n_embd_head  = hparams.n_embd_head_k(il);
     const int64_t n_embd_k_gqa = n_embd_head*n_head_kv;
 
-    // the message of controller ctrl, [n_embd, n_tokens]
+    const bool decode_views = n_tokens == 1 && getenv("LLAMA_INKLING2_DECODE_VIEWS") != nullptr;
+    auto prepare_rows = [&](ggml_tensor * t) {
+        if (!decode_views) {
+            return t;
+        }
+        auto * rows = ggml_transpose(ctx0, t);
+        return ggml_is_contiguous(rows) ? rows : ggml_cont(ctx0, rows);
+    };
+    auto select_row = [&](ggml_tensor * t, int row) {
+        if (decode_views) {
+            return ggml_view_2d(ctx0, t, n_embd, 1, t->nb[2], row*t->nb[1]);
+        }
+        auto * view = ggml_view_3d(ctx0, t, 1, n_embd, n_tokens, t->nb[1], t->nb[2], row*t->nb[0]);
+        return ggml_reshape_2d(ctx0, ggml_cont(ctx0, view), n_embd, n_tokens);
+    };
+    if (messages) {
+        messages = prepare_rows(messages);
+    }
     auto message = [&](int ctrl) {
-        return ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, messages, 1, n_embd, n_tokens, messages->nb[1], messages->nb[2], ctrl*messages->nb[0])), n_embd, n_tokens);
+        return select_row(messages, ctrl);
     };
 
     ggml_tensor * state   = recr->mctx->get_r_l(il);
@@ -324,9 +341,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     // attention inputs: SWA layers mix one, full-attention layers one each for Q, K and V
     ggml_tensor * inputs[3] = {cur, cur, cur};
     if (layer.attn_res_query) {
-        ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query);
-        for (int j = 0; j < 3; ++j) {
-            inputs[j] = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, mixed, 1, n_embd, n_tokens, mixed->nb[1], mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[0])), n_embd, n_tokens);
+        ggml_tensor * mixed = prepare_rows(mix(blocks, cur, layer.attn_res_query));
+        inputs[0] = select_row(mixed, 0);
+        for (int j = 1; j < 3; ++j) {
+            inputs[j] = decode_views && is_swa ? inputs[0] : select_row(mixed, is_swa ? 0 : j);
         }
     }
 
