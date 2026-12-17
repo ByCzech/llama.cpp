@@ -262,7 +262,7 @@ llama_model_instella_moe::graph::graph(const llama_model & model, const llm_grap
 
             // note: MLA with the absorption optimization converts into MQA (ie: GQA with 1 group)
             cur = build_attn(inp_attn,
-                    NULL, NULL, NULL, // [TAG_INSTELLA_GATED_ATTN] wo is applied after the gating
+                    nullptr, nullptr, // [TAG_INSTELLA_GATED_ATTN] wo is applied after the gating
                     Qcur, Kcur, Vcur, nullptr, nullptr, model.layers[il].wv_b, kq_scale, il);
             cb(cur, "attn_out", il);
 
@@ -279,7 +279,7 @@ llama_model_instella_moe::graph::graph(const llama_model & model, const llm_grap
             cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
             cb(cur, "attn_gated", il);
 
-            cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
+            cur = build_lora_mm(model.layers[il].wo, cur);
             cb(cur, "attn_o_proj", il);
         }
 
@@ -294,9 +294,9 @@ llama_model_instella_moe::graph::graph(const llama_model & model, const llm_grap
 
         if (!is_moe) {
             cur = build_ffn(cur,
-                model.layers[il].ffn_up, NULL, NULL,
-                model.layers[il].ffn_gate, NULL, NULL,
-                model.layers[il].ffn_down, NULL, NULL,
+                model.layers[il].ffn_up, nullptr,
+                model.layers[il].ffn_gate, nullptr,
+                model.layers[il].ffn_down, nullptr,
                 NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
             cb(cur, "ffn_out", il);
 
@@ -319,9 +319,9 @@ llama_model_instella_moe::graph::graph(const llama_model & model, const llm_grap
 
             ggml_tensor * ffn_shexp =
                 build_ffn(cur,
-                    model.layers[il].ffn_up_shexp, NULL, NULL,
-                    model.layers[il].ffn_gate_shexp, NULL, NULL,
-                    model.layers[il].ffn_down_shexp, NULL, NULL,
+                    model.layers[il].ffn_up_shexp, nullptr,
+                    model.layers[il].ffn_gate_shexp, nullptr,
+                    model.layers[il].ffn_down_shexp, nullptr,
                     NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
             cb(ffn_shexp, "ffn_shexp", il);
 
