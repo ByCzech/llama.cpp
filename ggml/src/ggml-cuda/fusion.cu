@@ -1078,6 +1078,51 @@ static bool ggml_cuda_match_moe_weighted_reduction(
 }
 
 
+static bool ggml_cuda_hc_post_rms_enabled(const ggml_backend_cuda_context & ctx) {
+    static const bool enabled = [] {
+        const char * value = getenv("GGML_CUDA_ENABLE_FUSE_HC_POST_RMS_NORM");
+        return value == nullptr || strcmp(value, "0") != 0;
+    }();
+    return enabled && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_PASCAL;
+}
+
+// Keep HC_POST as an output: the next residual update may still consume it.
+static int ggml_cuda_match_hc_post_rms(const ggml_cgraph * cgraph, int i) {
+    const bool prescale = cgraph->nodes[i]->op == GGML_OP_SCALE;
+    const int hc_idx = i + (prescale ? 3 : 2);
+    if (hc_idx + 2 >= cgraph->n_nodes) {
+        return 0;
+    }
+
+    const ggml_op ops[] = {
+        GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL,
+    };
+    const int outputs[] = { hc_idx, hc_idx + 2 };
+    const ggml_tensor * sigmoid = cgraph->nodes[hc_idx - 2];
+    const ggml_tensor * scale = cgraph->nodes[hc_idx - 1];
+    const ggml_tensor * hc = cgraph->nodes[hc_idx];
+    const ggml_tensor * rms = cgraph->nodes[hc_idx + 1];
+    const ggml_tensor * mul = cgraph->nodes[hc_idx + 2];
+    if (hc->op != GGML_OP_DSV4_HC_POST || hc->src[3] != nullptr || hc->ne[2] > 32 ||
+            hc->type != GGML_TYPE_F32 || sigmoid->op != GGML_OP_UNARY || scale->op != GGML_OP_SCALE ||
+            ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID ||
+            scale->src[0] != sigmoid || hc->src[2] != scale || rms->src[0] != hc ||
+            (mul->src[0] != rms && mul->src[1] != rms) || ggml_get_op_params_f32(scale, 1) != 0.0f) {
+        return 0;
+    }
+    const ggml_tensor * first = cgraph->nodes[i];
+    if (prescale && (sigmoid->src[0] != first || ggml_get_op_params_f32(first, 1) != 0.0f)) {
+        return 0;
+    }
+    const ggml_tensor * post = first->src[0];
+    const int count = hc_idx + 3 - i;
+    if (!post || post->type != GGML_TYPE_F32 || !ggml_are_same_shape(post, scale) ||
+            !ggml_can_fuse_subgraph(cgraph, i, count, ops + !prescale, outputs, 2)) {
+        return 0;
+    }
+    return hc_idx;
+}
+
 static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
                                int                                       node_idx,
                                std::initializer_list<enum ggml_op>       ops,
@@ -2575,6 +2620,20 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    if ((node->op == GGML_OP_SCALE || node->op == GGML_OP_UNARY) && ggml_cuda_hc_post_rms_enabled(*cuda_ctx) &&
+            cuda_ctx->stream_context().concurrent_events.empty()) {
+        if (const int hc_idx = ggml_cuda_match_hc_post_rms(cgraph, i)) {
+            const int outputs[] = { hc_idx, hc_idx + 2 };
+            const float scale_in = node->op == GGML_OP_SCALE ? ggml_get_op_params_f32(node, 0) : 1.0f;
+            const float scale_out = ggml_get_op_params_f32(cgraph->nodes[hc_idx - 1], 0);
+            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, hc_idx + 3 - i, outputs, 2, nullptr, true) &&
+                    ggml_cuda_op_hc_post_rms_norm(*cuda_ctx, cgraph->nodes[hc_idx], node->src[0], scale_in, scale_out,
+                                                cgraph->nodes[hc_idx + 1], cgraph->nodes[hc_idx + 2])) {
+                return hc_idx + 2 - i;
+            }
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 3], node, cgraph->nodes[i + 2]);
         return 3;
@@ -2632,7 +2691,19 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             break;
         }
     }
+    const bool hc_post_rms = ggml_cuda_hc_post_rms_enabled(*cuda_ctx);
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_tensor * first = cgraph->nodes[i];
+        if (hc_post_rms && (first->op == GGML_OP_SCALE || first->op == GGML_OP_UNARY)) {
+            if (const int hc_idx = ggml_cuda_match_hc_post_rms(cgraph, i)) {
+                ggml_tensor * hc = cgraph->nodes[hc_idx];
+                ggml_tensor * mul = cgraph->nodes[hc_idx + 2];
+                for (ggml_tensor * t : { first->src[0], hc->src[0], hc->src[1], hc }) {
+                    params->add_alloc_dep(params->user_data, t, mul);
+                }
+            }
+        }
+
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];

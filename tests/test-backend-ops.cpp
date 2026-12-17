@@ -5758,6 +5758,25 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     }
 };
 
+struct test_dsv4_hc_post_rms : public test_dsv4_hc_post {
+    test_dsv4_hc_post_rms(int64_t n_embd, int64_t n_tokens, bool identity, bool gate_prescaled)
+        : test_dsv4_hc_post(n_embd, n_tokens, identity, true, gate_prescaled, GGML_TYPE_F32, true) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DSV4_HC_POST_RMS";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * hc_post = test_dsv4_hc_post::build_graph(ctx);
+        ggml_tensor * gamma = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+        ggml_tensor * weighted = ggml_mul(ctx, ggml_rms_norm(ctx, hc_post, 1e-5f), gamma);
+
+        // Check both outputs, including the residual that survives the fusion.
+        return ggml_add(ctx, weighted, hc_post);
+    }
+};
+
 // MUL -> ADD -> SIGMOID -> SCALE of the pre/post weights, used by HC_PRE and HC_POST
 struct test_dsv4_hc_weights : public test_case {
     const int64_t n_embd;
@@ -13629,6 +13648,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true, false));
     test_cases.emplace_back(new test_dsv4_hc_post(2048, 21, true, true, false)); // Qwen4-35B-A3B prompt
     test_cases.emplace_back(new test_dsv4_hc_post(2048, 1, true, true, false));  // Qwen4-35B-A3B decode
+    test_cases.emplace_back(new test_dsv4_hc_post_rms(2048, 1, true, false));
+    test_cases.emplace_back(new test_dsv4_hc_post_rms(2560, 5, true, true));
+    test_cases.emplace_back(new test_dsv4_hc_post_rms(2048, 33, true, false)); // batch fallback
+    test_cases.emplace_back(new test_dsv4_hc_post_rms(2048, 1, false, false)); // non-identity fallback
+    test_cases.emplace_back(new test_dsv4_hc_post_rms(31, 1, true, false));   // scalar fallback
     for (bool identity : {false, true}) {
         for (bool gated : {false, true}) {
             test_cases.emplace_back(new test_dsv4_hc_post(31, 17, identity, gated, true, GGML_TYPE_BF16));
