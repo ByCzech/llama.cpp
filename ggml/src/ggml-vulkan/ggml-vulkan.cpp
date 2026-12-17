@@ -1221,7 +1221,7 @@ vk_subbuffer ggml_vk_subbuffer(const ggml_backend_vk_context* ctx, const vk_buff
     return { buf, offset, ggml_vk_get_max_buffer_range(ctx, buf, offset) };
 }
 
-void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx) {
+void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx, bool full) {
     VK_LOG_DEBUG("ggml_vk_sync_buffers()");
 
     const bool transfer_queue = subctx->p->q->transfer_only;
@@ -1229,6 +1229,23 @@ void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx) {
     if (ctx) {
         ctx->prealloc_x_need_sync = ctx->prealloc_y_need_sync = ctx->prealloc_split_k_need_sync = false;
     }
+
+    static const char * full_barrier = getenv("GGML_VK_FULL_BARRIER");
+    const bool light = !full && (!full_barrier || atoi(full_barrier) == 0) &&
+                       ctx && ctx->device->driver_id == vk::DriverId::eMesaRadv && !transfer_queue &&
+                       !subctx->s->transfer_pending;
+    if (light) {
+        subctx->s->buffer->buf.pipelineBarrier(
+            vk::PipelineStageFlagBits::eComputeShader,
+            vk::PipelineStageFlagBits::eComputeShader,
+            {},
+            {{vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite}},
+            {}, {});
+        subctx->s->last_barrier_compute_only = true;
+        return;
+    }
+    subctx->s->transfer_pending = false;
+    subctx->s->last_barrier_compute_only = false;
 
     subctx->s->buffer->buf.pipelineBarrier(
         subctx->p->q->stage_flags,
@@ -1241,6 +1258,14 @@ void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx) {
         {},
         {}
     );
+}
+
+// Every transfer uses a full dependency if the preceding barrier only covered shaders.
+void ggml_vk_before_transfer(vk_context& subctx) {
+    if (subctx->s->last_barrier_compute_only) {
+        ggml_vk_sync_buffers(nullptr, subctx);
+    }
+    subctx->s->transfer_pending = true;
 }
 
 static void ggml_vk_reset_event(vk_context& ctx, vk::Event& event) {
@@ -9624,6 +9649,7 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
             if (y_needs_k_padding) {
                 GGML_ASSERT(y_sz % 4 == 0);
                 // Zero B padding because clamping only A can produce 0 * Inf or NaN.
+                ggml_vk_before_transfer(subctx);
                 subctx->s->buffer->buf.fillBuffer(d_Y->buffer, 0, y_sz, 0);
                 ggml_vk_sync_buffers(ctx, subctx);
                 const ggml_tensor y_staged_dst = make_y_staged_dst();
@@ -14877,6 +14903,7 @@ void ggml_vk_conv_3d(ggml_backend_vk_context * ctx, vk_context & subctx, const g
     if (ggml_is_empty(src0)) {
         const vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
         const size_t size = ggml_nbytes(dst);
+        ggml_vk_before_transfer(subctx);
         subctx->s->buffer->buf.fillBuffer(dst_buf.buffer->buffer, dst_buf.offset + dst_buf.size - size, size, 0);
         return;
     }
@@ -16242,6 +16269,7 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
             }
         }
 
+        ggml_vk_before_transfer(cpy_ctx);
         cpy_ctx->s->buffer->buf.copyBuffer(ctx->sync_staging->buffer, buf->buffer, slices);
 
         if (size == stride_data) {
@@ -16298,6 +16326,7 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
             }
         }
 
+        ggml_vk_before_transfer(compute_ctx);
         compute_ctx->s->buffer->buf.copyBuffer(buf->buffer, ctx->sync_staging->buffer, slices);
 
         if (size == stride_data) {
@@ -17558,12 +17587,15 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     if (ctx->prealloc_size_add_rms_partials) {
         ggml_vk_preallocate_buffers(ctx, nullptr);
         compute_ctx = ggml_vk_get_compute_ctx(ctx);
-        // zero the partial sums with a GPU command, so that a capture includes it
+        // Order the fill after any reads or writes to this scratch allocation.
+        ggml_vk_sync_buffers(ctx, compute_ctx, true);
+        // Zero the partial sums with a GPU command, so that a capture includes it.
+        ggml_vk_before_transfer(compute_ctx);
         compute_ctx->s->buffer->buf.fillBuffer(ctx->prealloc_add_rms_partials->buffer, 0, ctx->prealloc_size_add_rms_partials, 0);
     }
     // Order each graph, including a replay, after the previous graph's buffer accesses.
     compute_ctx = ggml_vk_get_compute_ctx(ctx);
-    ggml_vk_sync_buffers(ctx, compute_ctx);
+    ggml_vk_sync_buffers(ctx, compute_ctx, true);
 
     // Submit after enough work has accumulated, to overlap CPU cmdbuffer generation with GPU execution.
     // Estimate the amount of compute work using flops, and submit every 200 GFLOP

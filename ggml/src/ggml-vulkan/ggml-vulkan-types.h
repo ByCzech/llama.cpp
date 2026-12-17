@@ -1220,6 +1220,9 @@ struct vk_event {
 
 struct vk_submission {
     vk_command_buffer* buffer = nullptr;
+    // The first barrier must also order accesses from previous command buffers.
+    bool transfer_pending = true;
+    bool last_barrier_compute_only = false;
     std::vector<vk_semaphore> wait_semaphores;
     std::vector<vk_semaphore> signal_semaphores;
 };

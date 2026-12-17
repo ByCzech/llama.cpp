@@ -488,7 +488,9 @@ bool ggml_backend_vk_comm_allreduce_tensor(void * comm_ctx, ggml_tensor ** tenso
         vk_context c = ggml_vk_get_compute_ctx(ctx);
         ggml_vk_sync_buffers(ctx, c);
         if (!(t->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+            ggml_vk_before_transfer(c);
             c->s->buffer->buf.fillBuffer(hbuf->buffer, slot_offs, GGML_PAD(slot_size, 4), 0);
+            ggml_vk_before_transfer(c);
             c->s->buffer->buf.fillBuffer(tbuf->buffer, toffs, nbytes, 0);
         } else if (wire == GGML_TYPE_F32) {
             ggml_vk_buffer_copy_async(c, hbuf, slot_offs, tbuf, toffs, nbytes);
