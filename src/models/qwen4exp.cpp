@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
@@ -836,15 +837,31 @@ public:
 
     // tokens per cell list, 0 for the n_kv-wide mask: flash attention reads only the listed rows, so the other
     // sequences of a unified cache cost nothing
-    // with few tokens per sequence (decode, drafts) each token has its own list, a prompt shares one list per 8 tokens,
-    // the query tile of the flash attention kernels
+    // with few tokens per sequence (decode, drafts) each token has its own list, a prompt shares one list per 2 tokens
+    // in a shared list each token computes over the picks of both tokens, and the pair loads the rows they share once
     // every graph takes the lists, at any cache size: a graph of another shape replaces the reserved allocation, and
     // the growing graphs of a prompt then re-plan it at every ubatch
     static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) {
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
         }
-        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
+        if (ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64) {
+            return 1;
+        }
+        // Use groups of eight to compare the original prefill path in the same build.
+        static const uint32_t prompt_group = []() -> uint32_t {
+            const char * value = std::getenv("LLAMA_KV_ROWS_GROUP");
+            if (value && value[0] != '\0' && value[1] == '\0') {
+                switch (value[0]) {
+                    case '1': return 1;
+                    case '2': return 2;
+                    case '4': return 4;
+                    case '8': return 8;
+                }
+            }
+            return 2;
+        }();
+        return prompt_group;
     }
 
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
