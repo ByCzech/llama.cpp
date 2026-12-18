@@ -66,7 +66,8 @@ void llama_memory_record_tensor_role(
 bool llama_memory_visit_tensor_roles(
         const std::vector<llama_memory_tensor_role> & roles,
         const std::vector<std::pair<std::string, ggml_tensor *>> & tensors,
-        int32_t n_layer, int32_t n_layer_all, const llama_memory_placement_visitor & visitor);
+        int32_t n_layer, int32_t n_layer_all, bool trunk_optional, bool mtp_optional,
+        const llama_memory_placement_visitor & visitor);
 
 // Logical storage placement of loaded weights, not physical residency or execution profiling.
 // False can accompany partial results. Shared tensors can occur under more than one role.

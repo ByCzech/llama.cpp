@@ -31,7 +31,8 @@ void llama_memory_record_tensor_role(
 bool llama_memory_visit_tensor_roles(
         const std::vector<llama_memory_tensor_role> & roles,
         const std::vector<std::pair<std::string, ggml_tensor *>> & tensors,
-        int32_t n_layer, int32_t n_layer_all, const llama_memory_placement_visitor & visitor) {
+        int32_t n_layer, int32_t n_layer_all, bool trunk_optional, bool mtp_optional,
+        const llama_memory_placement_visitor & visitor) {
     bool complete = true;
     std::set<const ggml_tensor *> classified;
     std::set<int32_t> layers;
@@ -63,8 +64,12 @@ bool llama_memory_visit_tensor_roles(
             complete = false;
         }
     }
-    // Reused blocks or new loading paths may bypass tensor creation. Keep these layers unknown.
-    for (int32_t layer = 0; layer < n_layer_all; ++layer) {
+    // A standalone MTP head has no trunk roles. A trunk-only file has no MTP roles.
+    // Once a group has any roles, keep reporting missing layers within that group.
+    const auto mtp_begin = layers.lower_bound(n_layer);
+    const int32_t first_layer = trunk_optional && mtp_begin == layers.begin() ? n_layer : 0;
+    const int32_t end_layer = mtp_optional && mtp_begin == layers.end() ? n_layer : n_layer_all;
+    for (int32_t layer = first_layer; layer < end_layer; ++layer) {
         if (layers.count(layer) == 0) {
             const auto part = layer < n_layer ? LLAMA_MEMORY_MODEL_PART_REPEATING : LLAMA_MEMORY_MODEL_PART_MTP;
             visitor({part, layer, nullptr, false});

@@ -1496,6 +1496,8 @@ struct llama_model::impl {
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
     std::unordered_set<ggml_backend_buffer_t> mmap_buffers;
     std::vector<llama_memory_tensor_role> memory_tensor_roles;
+    bool memory_trunk_optional = false;
+    bool memory_mtp_optional = false;
 
     buft_list_t cpu_buft_list;
     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
@@ -2688,7 +2690,8 @@ bool llama_model::visit_placement(const llama_memory_placement_visitor & visitor
         n_layer = static_cast<const llama_model_inkling2_loop &>(*this).n_layer_phys();
         n_layer_all = n_layer;
     }
-    return llama_memory_visit_tensor_roles(pimpl->memory_tensor_roles, tensors_by_name, n_layer, n_layer_all, visitor);
+    return llama_memory_visit_tensor_roles(pimpl->memory_tensor_roles, tensors_by_name, n_layer, n_layer_all,
+        pimpl->memory_trunk_optional, pimpl->memory_mtp_optional, visitor);
 }
 
 bool llama_model_visit_placement(const llama_model * model, const llama_memory_placement_visitor & visitor) {
@@ -4360,7 +4363,7 @@ void llama_model_base::create_tensor_qkv(llama_layer & layer, int bid,
     }
 }
 
-llama_model_base::nextn_flags_t llama_model_base::nextn_flags(llama_model_loader & ml, llm_tensor trunk_probe) const {
+llama_model_base::nextn_flags_t llama_model_base::nextn_flags(llama_model_loader & ml, llm_tensor trunk_probe) {
     int trunk = 0;
     int mtp   = 0;
 
@@ -4373,6 +4376,9 @@ llama_model_base::nextn_flags_t llama_model_base::nextn_flags(llama_model_loader
             mtp = TENSOR_NOT_REQUIRED;
         }
     }
+
+    pimpl->memory_trunk_optional = (trunk & TENSOR_NOT_REQUIRED) != 0;
+    pimpl->memory_mtp_optional   = (mtp   & TENSOR_NOT_REQUIRED) != 0;
 
     if (!ml.load_mtp) {
         mtp |= TENSOR_SKIP;

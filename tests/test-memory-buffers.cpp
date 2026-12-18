@@ -474,7 +474,7 @@ static void test_partial_assignment_report() {
 }
 #endif
 
-static llama_context_ptr context(llama_model * model, bool embeddings = false) {
+static llama_context_ptr context(llama_model * model, bool embeddings = false, llama_context * mtp_target = nullptr) {
     auto params = llama_context_default_params();
     params.n_ctx = 256;
     params.n_batch = 16;
@@ -485,6 +485,10 @@ static llama_context_ptr context(llama_model * model, bool embeddings = false) {
     params.offload_kqv = false;
     params.op_offload = false;
     params.embeddings = embeddings;
+    if (mtp_target) {
+        params.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        params.ctx_other = mtp_target;
+    }
     llama_context_ptr ctx(llama_init_from_model(model, params));
     GGML_ASSERT(ctx);
     return ctx;
@@ -682,7 +686,7 @@ static void check_native_sizes(const llama_context * ctx, const inventory & weig
     GGML_ASSERT(actual.empty());
 }
 
-static void check_placement(const llama_model * model, int32_t expected_layers, bool mtp = false) {
+static void check_placement(const llama_model * model, int32_t trunk_end, bool mtp = false, bool trunk = true) {
     std::set<int32_t> layers;
     std::set<int32_t> mtp_layers;
     bool input = false;
@@ -703,13 +707,14 @@ static void check_placement(const llama_model * model, int32_t expected_layers, 
         }
     }));
     GGML_ASSERT(input && output);
-    GGML_ASSERT(layers.size() == (size_t) expected_layers);
-    for (int32_t layer = 0; layer < expected_layers; ++layer) {
+    const int32_t trunk_layers = trunk ? trunk_end : 0;
+    GGML_ASSERT(layers.size() == (size_t) trunk_layers);
+    for (int32_t layer = 0; layer < trunk_layers; ++layer) {
         GGML_ASSERT(layers.count(layer) == 1);
     }
     GGML_ASSERT(mtp_layers.size() == (mtp ? 1u : 0u));
     if (mtp) {
-        GGML_ASSERT(mtp_layers.count(expected_layers) == 1);
+        GGML_ASSERT(mtp_layers.count(trunk_end) == 1);
     }
 }
 
@@ -989,6 +994,75 @@ static void test_model(const std::string & arch, const char * model_path) {
     std::printf("memory buffers: %s PASSED\n", arch.c_str());
 }
 
+static void test_mtp_placement(const std::string & path) {
+    auto data = metadata("qwen35");
+    gguf_set_val_u32(data.get(), "qwen35.block_count", 3);
+    gguf_set_val_u32(data.get(), "qwen35.nextn_predict_layers", 1);
+    std::set<ggml_backend_buffer_t> initialized;
+    auto params = model_params();
+    params.load_mtp = true;
+    params.load_mode = LLAMA_LOAD_MODE_NONE;
+    llama_model_ptr combined(llama_model_init_from_user(data.get(), initialize_tensor, &initialized, params));
+    GGML_ASSERT(combined);
+    check_placement(combined.get(), 2, true);
+    check_weight_storage(combined.get());
+
+    const auto combined_path = path + ".mtp-combined";
+    llama_model_save_to_file(combined.get(), combined_path.c_str());
+    ggml_context * raw_tensors = nullptr;
+    gguf_context_ptr source(gguf_init_from_file(combined_path.c_str(), {false, &raw_tensors}));
+    ggml_context_ptr tensors(raw_tensors);
+    GGML_ASSERT(source && tensors);
+    GGML_ASSERT(std::remove(combined_path.c_str()) == 0);
+    const auto load_subset = [&](const char * suffix, const char * first_excluded, const char * second_excluded = "") {
+        gguf_context_ptr subset(gguf_init_empty());
+        gguf_set_kv(subset.get(), data.get());
+        for (int64_t i = 0; i < gguf_get_n_tensors(source.get()); ++i) {
+            auto * tensor = ggml_get_tensor(tensors.get(), gguf_get_tensor_name(source.get(), i));
+            GGML_ASSERT(tensor);
+            if (std::strncmp(tensor->name, first_excluded, std::strlen(first_excluded)) != 0 &&
+                    (*second_excluded == '\0' || std::strncmp(tensor->name, second_excluded, std::strlen(second_excluded)) != 0)) {
+                gguf_add_tensor(subset.get(), tensor);
+            }
+        }
+        const auto subset_path = path + suffix;
+        GGML_ASSERT(gguf_write_to_file(subset.get(), subset_path.c_str(), false));
+        llama_model_ptr model(llama_model_load_from_file(subset_path.c_str(), params));
+        GGML_ASSERT(model);
+        GGML_ASSERT(std::remove(subset_path.c_str()) == 0);
+        return model;
+    };
+    auto trunk = load_subset(".mtp-trunk", "blk.2.");
+    auto head = load_subset(".mtp-head", "blk.0.", "blk.1.");
+    check_placement(trunk.get(), 2);
+    check_placement(head.get(), 2, true, false);
+    check_weight_storage(trunk.get());
+    check_weight_storage(head.get());
+
+    // The loader permits a missing first trunk block, but this file still has trunk weights.
+    auto incomplete = load_subset(".mtp-incomplete", "blk.0.");
+    bool missing_first_layer = false;
+    GGML_ASSERT(!llama_model_visit_weight_storage(incomplete.get(), [&](const llama_memory_weight_storage_view & view) {
+        if (view.placement.part == LLAMA_MEMORY_MODEL_PART_REPEATING && view.placement.layer == 0) {
+            GGML_ASSERT(!view.placement.known && view.missing_reason);
+            missing_first_layer = true;
+        }
+    }));
+    GGML_ASSERT(missing_first_layer);
+#ifdef TLLAMA_TEST_MEMORY_REPORT
+    server_memory_native collector;
+    auto main_ctx = context(combined.get());
+    auto mtp_ctx = context(combined.get(), false, main_ctx.get());
+    check_report(collector, {main_ctx.get(), mtp_ctx.get(), nullptr, true});
+    collector.reset();
+    auto trunk_ctx = context(trunk.get());
+    auto head_ctx = context(head.get(), false, trunk_ctx.get());
+    check_report(collector, {trunk_ctx.get(), head_ctx.get(), nullptr, true});
+    collector.reset();
+#endif
+    std::puts("memory placement: embedded and standalone MTP PASSED");
+}
+
 int main(int argc, char ** argv) {
     GGML_ASSERT(argc == 2 || (argc == 3 && std::string(argv[1]) == "--write-model"));
     llama_log_set([](ggml_log_level level, const char * text, void *) {
@@ -1017,25 +1091,6 @@ int main(int argc, char ** argv) {
     test_locality_native_lifecycle();
     test_native_diagnostic_settings();
 #endif
-    {
-        auto data = metadata("qwen35");
-        gguf_set_val_u32(data.get(), "qwen35.block_count", 3);
-        gguf_set_val_u32(data.get(), "qwen35.nextn_predict_layers", 1);
-        std::set<ggml_backend_buffer_t> initialized;
-        auto params = model_params();
-        params.load_mtp = true;
-        llama_model_ptr model(llama_model_init_from_user(data.get(), initialize_tensor, &initialized, params));
-        GGML_ASSERT(model);
-        check_placement(model.get(), 2, true);
-        check_weight_storage(model.get());
-#ifdef TLLAMA_TEST_MEMORY_REPORT
-        auto main_ctx = context(model.get());
-        auto mtp_ctx = context(model.get());
-        server_memory_native collector;
-        check_report(collector, {main_ctx.get(), mtp_ctx.get(), nullptr, true});
-        collector.reset();
-#endif
-        std::puts("memory placement: MTP PASSED");
-    }
+    test_mtp_placement(argv[1]);
     llama_backend_free();
 }

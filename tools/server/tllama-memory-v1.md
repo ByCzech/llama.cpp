@@ -138,7 +138,10 @@ physical memory heap. A mixed group can have one provider and multiple proved
 assignment devices.
 
 Placement describes weight storage/backend assignment, not where every operation
-executes. CPU context state and projector buffers remain visible independently;
+executes. A standalone NextN/MTP model reports the weights loaded from its own
+GGUF. Trunk weights that belong to a separate main model are expected on that
+model owner. Missing layers within a group of loaded weights still reduce
+coverage. CPU context state and projector buffers remain visible independently;
 weight-layer placement does not justify ignoring them.
 
 ## Allocation locality
